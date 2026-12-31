@@ -4,6 +4,7 @@
 #include <Eigen/Dense>
 #include <deque>
 #include <functional>
+#include <limits>
 #include <map>
 
 namespace tools
@@ -39,17 +40,14 @@ public:
       [](const Eigen::VectorXd & a, const Eigen::VectorXd & b) { return a - b; });
 
   std::map<std::string, double> data;  //卡方检验数据
-  std::deque<int> recent_nis_failures{0};
+  std::deque<int> recent_nis_failures;
   size_t window_size = 100;
-  double last_nis;
+  // NaN before the first measurement or if the last update was rejected as invalid.
+  double last_nis = std::numeric_limits<double>::quiet_NaN();
 
 private:
   Eigen::MatrixXd I;
   std::function<Eigen::VectorXd(const Eigen::VectorXd &, const Eigen::VectorXd &)> x_add;
-
-  int nees_count_ = 0;
-  int nis_count_ = 0;
-  int total_count_ = 0;
 };
 
 }  // namespace tools

@@ -2,11 +2,13 @@
 
 #include <yaml-cpp/yaml.h>
 
+#include "yolos/yolo11_rm2027_trt.hpp"
+#ifndef SP_TENSORRT_ONLY
 #include "yolos/yolo11.hpp"
 #include "yolos/yolo11_rm2027.hpp"
-#include "yolos/yolo11_rm2027_trt.hpp"
 #include "yolos/yolov5.hpp"
 #include "yolos/yolov8.hpp"
+#endif
 
 namespace auto_aim
 {
@@ -15,33 +17,29 @@ YOLO::YOLO(const std::string & config_path, bool debug)
   auto yaml = YAML::LoadFile(config_path);
   auto yolo_name = yaml["yolo_name"].as<std::string>();
 
-  if (yolo_name == "yolov8") {
-    yolo_ = std::make_unique<YOLOV8>(config_path, debug);
-  }
-
-  else if (yolo_name == "yolo11") {
-    yolo_ = std::make_unique<YOLO11>(config_path, debug);
-  }
-
-  else if (yolo_name == "yolo11_rm2027") {
-    yolo_ = std::make_unique<YOLO11RM2027>(config_path, debug);
-  }
-
-  else if (yolo_name == "yolo11_rm2027_trt") {
+  if (yolo_name == "yolo11_rm2027_trt") {
 #ifdef SP_ENABLE_TENSORRT
     yolo_ = std::make_unique<YOLO11RM2027TRT>(config_path, debug);
 #else
     throw std::runtime_error(
       "yolo11_rm2027_trt requires TensorRT (build on Jetson/CUDA host with TensorRT installed)!");
 #endif
-  }
-
-  else if (yolo_name == "yolov5") {
+#ifndef SP_TENSORRT_ONLY
+  } else if (yolo_name == "yolov8") {
+    yolo_ = std::make_unique<YOLOV8>(config_path, debug);
+  } else if (yolo_name == "yolo11") {
+    yolo_ = std::make_unique<YOLO11>(config_path, debug);
+  } else if (yolo_name == "yolo11_rm2027") {
+    yolo_ = std::make_unique<YOLO11RM2027>(config_path, debug);
+  } else if (yolo_name == "yolov5") {
     yolo_ = std::make_unique<YOLOV5>(config_path, debug);
-  }
-
-  else {
+#endif
+  } else {
+#ifdef SP_TENSORRT_ONLY
+    throw std::runtime_error("TensorRT-only build requires yolo_name: yolo11_rm2027_trt");
+#else
     throw std::runtime_error("Unknown yolo name: " + yolo_name + "!");
+#endif
   }
 }
 

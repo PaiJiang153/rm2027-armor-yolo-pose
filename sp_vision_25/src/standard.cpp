@@ -51,18 +51,27 @@ int main(int argc, char * argv[])
   Eigen::Quaterniond q;
   std::chrono::steady_clock::time_point t;
 
-  auto mode = io::Mode::idle;
-  auto last_mode = io::Mode::idle;
+  io::ControlState::TimePoint mode_since{};
 
   while (!exiter.exit()) {
     camera.read(img, t);
-    q = cboard.imu_at(t - 1ms);
-    mode = cboard.mode;
-
-    if (last_mode != mode) {
-      tools::logger()->info("Switch to {}", io::MODES[mode]);
-      last_mode = mode;
+    const auto state = cboard.control_state();
+    if (mode_since != state.mode_since) {
+      cboard.send({});
+      tracker.reset();
+      aimer.reset();
+      shooter.reset();
+      tools::logger()->info("Switch to {}", io::MODES[state.mode]);
+      mode_since = state.mode_since;
     }
+    if (state.mode != io::Mode::auto_aim) continue;
+    if (img.empty() || !state.accepts(io::Mode::auto_aim, t, steady_clock::now())) {
+      cboard.send({});
+      aimer.reset();
+      shooter.reset();
+      continue;
+    }
+    q = cboard.imu_at(t - 1ms);
 
     // recorder.record(img, q, t);
 
@@ -74,10 +83,13 @@ int main(int argc, char * argv[])
 
     auto targets = tracker.track(armors, t);
 
-    auto command = aimer.aim(targets, t, cboard.bullet_speed);
-
-    cboard.send(command);
+    auto command = aimer.aim(targets, t, state.bullet_speed);
+    if (!cboard.send_if_current(command, io::Mode::auto_aim, t)) {
+      aimer.reset();
+      shooter.reset();
+    }
   }
 
+  cboard.send({});
   return 0;
 }

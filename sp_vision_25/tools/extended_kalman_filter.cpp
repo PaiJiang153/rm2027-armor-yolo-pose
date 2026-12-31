@@ -1,22 +1,32 @@
 #include "extended_kalman_filter.hpp"
 
+#include <array>
+#include <cmath>
 #include <numeric>
 
 namespace tools
 {
+namespace
+{
+constexpr double kUnavailable = std::numeric_limits<double>::quiet_NaN();
+// Upper 95% chi-square quantiles for the observation sizes used by auto_aim and auto_buff.
+constexpr std::array<double, 5> kNis95{kUnavailable, 3.841459, 5.991465, 7.814728, 9.487729};
+constexpr std::array<const char *, 4> kResidualKeys{
+  "residual_yaw", "residual_pitch", "residual_distance", "residual_angle"};
+}  // namespace
+
 ExtendedKalmanFilter::ExtendedKalmanFilter(
   const Eigen::VectorXd & x0, const Eigen::MatrixXd & P0,
   std::function<Eigen::VectorXd(const Eigen::VectorXd &, const Eigen::VectorXd &)> x_add)
 : x(x0), P(P0), I(Eigen::MatrixXd::Identity(x0.rows(), x0.rows())), x_add(x_add)
 {
-  data["residual_yaw"] = 0.0;
-  data["residual_pitch"] = 0.0;
-  data["residual_distance"] = 0.0;
-  data["residual_angle"] = 0.0;
-  data["nis"] = 0.0;
-  data["nees"] = 0.0;
-  data["nis_fail"] = 0.0;
-  data["nees_fail"] = 0.0;
+  for (auto key : kResidualKeys) data[key] = kUnavailable;
+  data["nis"] = kUnavailable;
+  data["nis_threshold"] = kUnavailable;
+  data["nis_fail"] = kUnavailable;
+  // Debug clients access these keys with .at(). NEES needs independent state ground truth.
+  data["nees"] = kUnavailable;
+  data["nees_fail"] = kUnavailable;
   data["recent_nis_failures"] = 0.0;
 }
 
@@ -46,48 +56,48 @@ Eigen::VectorXd ExtendedKalmanFilter::update(
   std::function<Eigen::VectorXd(const Eigen::VectorXd &)> h,
   std::function<Eigen::VectorXd(const Eigen::VectorXd &, const Eigen::VectorXd &)> z_subtract)
 {
-  Eigen::VectorXd x_prior = x;
-  Eigen::MatrixXd K = P * H.transpose() * (H * P * H.transpose() + R).inverse();
+  last_nis = data["nis"] = data["nis_fail"] = kUnavailable;
+  const auto dim = static_cast<std::size_t>(z.size());
+  const double threshold = dim < kNis95.size() ? kNis95[dim] : kUnavailable;
+  data["nis_threshold"] = threshold;
+  for (auto key : kResidualKeys) data[key] = kUnavailable;
+  if (dim == 0 || !z.allFinite() || !H.allFinite() || !R.allFinite()) return x;
 
-  // Stable Compution of the Posterior Covariance
-  // https://github.com/rlabbe/Kalman-and-Bayesian-Filters-in-Python/blob/master/07-Kalman-Filter-Math.ipynb
-  P = (I - K * H) * P * (I - K * H).transpose() + K * R * K.transpose();
+  // Use the same prior innovation and its covariance for the NIS and the state correction.
+  const Eigen::VectorXd predicted = h(x);
+  if (!predicted.allFinite()) return x;
+  const Eigen::VectorXd innovation = z_subtract(z, predicted);
+  const Eigen::MatrixXd PHt = P * H.transpose();
+  const Eigen::MatrixXd S = H * PHt + R;
+  if (!innovation.allFinite() || !S.allFinite()) return x;
+  const Eigen::LLT<Eigen::MatrixXd> factor(S);
+  if (factor.info() != Eigen::Success) return x;
+  const double nis = innovation.dot(factor.solve(innovation));
+  const Eigen::MatrixXd K = factor.solve(PHt.transpose()).transpose();
+  const Eigen::VectorXd correction = K * innovation;
+  if (!std::isfinite(nis) || !correction.allFinite()) return x;
 
-  x = x_add(x, K * z_subtract(z, h(x)));
-
-  /// 卡方检验
-  Eigen::VectorXd residual = z_subtract(z, h(x));
-  // 新增检验
-  Eigen::MatrixXd S = H * P * H.transpose() + R;
-  double nis = residual.transpose() * S.inverse() * residual;
-  double nees = (x - x_prior).transpose() * P.inverse() * (x - x_prior);
-
-  // 卡方检验阈值（自由度=4，取置信水平95%）
-  constexpr double nis_threshold = 0.711;
-  constexpr double nees_threshold = 0.711;
-
-  if (nis > nis_threshold) nis_count_++, data["nis_fail"] = 1;
-  if (nees > nees_threshold) nees_count_++, data["nees_fail"] = 1;
-  total_count_++;
-  last_nis = nis;
-
-  recent_nis_failures.push_back(nis > nis_threshold ? 1 : 0);
-
-  if (recent_nis_failures.size() > window_size) {
-    recent_nis_failures.pop_front();
+  // Joseph form. Commit both estimates only when the full update is well defined.
+  const Eigen::MatrixXd A = I - K * H;
+  const Eigen::MatrixXd posterior = A * P * A.transpose() + K * R * K.transpose();
+  const Eigen::VectorXd corrected = x_add(x, correction);
+  if (!posterior.allFinite() || !corrected.allFinite()) return x;
+  P = posterior;
+  x = corrected;
+  for (std::size_t i = 0; i < dim && i < kResidualKeys.size(); ++i) {
+    data[kResidualKeys[i]] = innovation[i];
   }
-
-  int recent_failures = std::accumulate(recent_nis_failures.begin(), recent_nis_failures.end(), 0);
-  double recent_rate = static_cast<double>(recent_failures) / recent_nis_failures.size();
-
-  data["residual_yaw"] = residual[0];
-  data["residual_pitch"] = residual[1];
-  data["residual_distance"] = residual[2];
-  data["residual_angle"] = residual[3];
-  data["nis"] = nis;
-  data["nees"] = nees;
-  data["recent_nis_failures"] = recent_rate;
-
+  last_nis = data["nis"] = nis;
+  if (std::isfinite(threshold)) {
+    const int failed = nis > threshold ? 1 : 0;
+    data["nis_fail"] = failed;
+    recent_nis_failures.push_back(failed);
+    while (recent_nis_failures.size() > window_size) recent_nis_failures.pop_front();
+    const auto failures = std::accumulate(recent_nis_failures.begin(), recent_nis_failures.end(), 0);
+    data["recent_nis_failures"] = recent_nis_failures.empty()
+                                    ? 0.0
+                                    : static_cast<double>(failures) / recent_nis_failures.size();
+  }
   return x;
 }
 

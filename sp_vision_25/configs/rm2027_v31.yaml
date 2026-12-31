@@ -1,0 +1,97 @@
+# RM2027 v31 OpenVINO 640_int8 离线验证配置，实机需重新标定
+# enemy_color: "red"
+enemy_color: "blue"
+
+#####-----神经网络参数-----#####
+yolo_name: yolo11_rm2027
+yolo11_rm2027_model_path: ../weights/v3_11n/640_int8/best.xml
+digit_cls_model_path: ../weights/v3_11n/rm2027_digit_cls.onnx
+digit_min_aspect: 0.35
+digit_min_confidence: 0.55
+
+classify_model: assets/tiny_resnet.onnx
+yolo11_model_path: assets/yolo11.xml
+yolov8_model_path: assets/yolov8.xml
+yolov5_model_path: assets/yolov5.xml
+# Intel i7-13700 可选 "CPU" 或 "GPU"（UHD 770 核显，或 "AUTO"）
+device: CPU
+min_confidence: 0.38
+side_min_confidence: 0.38
+nms_threshold: 0.35
+use_traditional: false
+
+#####-----RMU 2027 新装甲板 3D 物理尺寸（单位：米，闭合 LED 发光外框四角）-----#####
+# 【实车部署前请按 RMU 2027 官方规范图纸精确核对以下宽高，直接决定 PnP 测距精度！】
+small_armor_width: 0.135
+small_armor_height: 0.125
+big_armor_width: 0.230
+big_armor_height: 0.125
+
+#####-----ROI-----#####
+roi:
+  x: 0
+  y: 0
+  width: -1
+  height: -1
+
+use_roi: false
+
+#####-----传统方法参数（仅占位兼容）-----#####
+threshold: 150
+max_angle_error: 45
+min_lightbar_ratio: 1.5
+max_lightbar_ratio: 20
+min_lightbar_length: 8
+min_armor_ratio: 1
+max_armor_ratio: 5
+max_side_ratio: 1.5
+max_rectangular_error: 25
+
+#####-----tracker参数-----#####
+min_detect_count: 5
+max_temp_lost_count: 15
+outpost_max_temp_lost_count: 75
+
+#####-----aimer参数-----#####
+yaw_offset: 0.0
+pitch_offset: 0.0
+comming_angle: 60
+leaving_angle: 20
+decision_speed: 8
+high_speed_delay_time: 0.030
+low_speed_delay_time: 0.015
+
+#####-----shooter参数-----#####
+first_tolerance: 3
+second_tolerance: 2
+judge_distance: 2
+auto_fire: false
+
+#####-----相机与外参（请按实车标定结果替换）-----#####
+camera_name: "hikrobot"
+exposure_ms: 2
+gain: 16
+vid_pid: "2bdf:0001"
+
+R_gimbal2imubody: [-1, 0, 0, 0, -1, 0, 0, 0, 1]
+camera_matrix: [1818.3669452465165, 0, 751.06226574703498, 0, 1822.494494078506, 530.43671556112133, 0, 0, 1]
+distort_coeffs: [-0.077944626599568856, 0.15447826031486889, -0.0025714394278524674, 0.00083016311301273629, 0]
+R_camera2gimbal: [-0.0083195760046954614, 0.010498791137270739, 0.99991027599468041, -0.99960756138647755, -0.026835747568381807, -0.0080352891314148939, 0.026748978935305992, -0.99958472279097077, 0.010717933047771133]
+t_camera2gimbal: [0.094969301833534511, 0.095006290298006682, 0.050987066291756609]
+
+#####-----cboard / gimbal / planner 参数-----#####
+quaternion_canid: 0x100
+bullet_speed_canid: 0x101
+# 该 ID 的有效模式帧超过设定间隔即按空闲处理。单位为毫秒，0 或缺省兼容旧配置。
+mode_heartbeat_timeout_ms: 200
+send_canid: 0xff
+can_interface: "can0"
+com_port: "/dev/gimbal"
+
+fire_thresh: 0.003
+max_yaw_acc: 50
+Q_yaw: [9e6, 0]
+R_yaw: [1]
+max_pitch_acc: 100
+Q_pitch: [9e6, 0]
+R_pitch: [1]

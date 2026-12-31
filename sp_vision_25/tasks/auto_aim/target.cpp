@@ -1,6 +1,8 @@
 #include "target.hpp"
 
-#include <numeric>
+#include <algorithm>
+#include <cmath>
+#include <limits>
 
 #include "tools/logger.hpp"
 #include "tools/math_tools.hpp"
@@ -10,19 +12,9 @@ namespace auto_aim
 Target::Target(
   const Armor & armor, std::chrono::steady_clock::time_point t, double radius, int armor_num,
   Eigen::VectorXd P0_dig)
-: name(armor.name),
-  armor_type(armor.type),
-  jumped(false),
-  last_id(0),
-  update_count_(0),
-  armor_num_(armor_num),
-  t_(t),
-  is_switch_(false),
-  is_converged_(false),
-  switch_count_(0)
+: name(armor.name), armor_type(armor.type), priority(armor.priority), armor_num_(armor_num), t_(t)
 {
   auto r = radius;
-  priority = armor.priority;
   const Eigen::VectorXd & xyz = armor.xyz_in_world;
   const Eigen::VectorXd & ypr = armor.ypr_in_world;
 
@@ -129,17 +121,22 @@ void Target::predict(double dt)
   };
 
   // 前哨站转速特判
-  if (this->convergened() && this->name == ArmorName::outpost && std::abs(this->ekf_.x[7]) > 2)
-    this->ekf_.x[7] = this->ekf_.x[7] > 0 ? 2.51 : -2.51;
+  if (convergened() && name == ArmorName::outpost && std::abs(angular_velocity()) > 2) {
+    ekf_.x[kYawRate] = std::copysign(2.51, angular_velocity());
+  }
 
   ekf_.predict(F, Q, f);
 }
 
-void Target::update(const Armor & armor)
+bool Target::update(const Armor & armor)
 {
+  if (!armor.xyz_in_world.allFinite() || !armor.ypr_in_world.allFinite() ||
+      !armor.ypd_in_world.allFinite() || !std::isfinite(armor.ratio)) {
+    return false;
+  }
   // 装甲板匹配
-  int id;
-  auto min_angle_error = 1e10;
+  int id = -1;
+  auto min_angle_error = std::numeric_limits<double>::infinity();
   const std::vector<Eigen::Vector4d> & xyza_list = armor_xyza_list();
 
   std::vector<std::pair<Eigen::Vector4d, int>> xyza_i_list;
@@ -155,8 +152,9 @@ void Target::update(const Armor & armor)
       return ypd1[2] < ypd2[2];
     });
 
-  // 取前3个distance最小的装甲板
-  for (int i = 0; i < 3; i++) {
+  // 平衡机器人只有两块板，其他车型最多检查最近三块。
+  const auto candidates = std::min<std::size_t>(3, xyza_i_list.size());
+  for (std::size_t i = 0; i < candidates; ++i) {
     const auto & xyza = xyza_i_list[i].first;
     Eigen::Vector3d ypd = tools::xyz2ypd(xyza.head(3));
     auto angle_error = std::abs(tools::limit_rad(armor.ypr_in_world[0] - xyza[3])) +
@@ -168,23 +166,16 @@ void Target::update(const Armor & armor)
     }
   }
 
+  if (id < 0 || !update_ypda(armor, id)) return false;
   if (id != 0) jumped = true;
-
-  if (id != last_id) {
-    is_switch_ = true;
-  } else {
-    is_switch_ = false;
-  }
-
+  is_switch_ = id != last_id;
   if (is_switch_) switch_count_++;
-
   last_id = id;
   update_count_++;
-
-  update_ypda(armor, id);
+  return true;
 }
 
-void Target::update_ypda(const Armor & armor, int id)
+bool Target::update_ypda(const Armor & armor, int id)
 {
   //观测jacobi
   Eigen::MatrixXd H = h_jacobian(ekf_.x, id);
@@ -229,6 +220,7 @@ void Target::update_ypda(const Armor & armor, int id)
   Eigen::VectorXd z{{ypd[0], ypd[1], ypd[2], ypr[0]}};  //获得观测量
 
   ekf_.update(z, H, R, h, z_subtract);
+  return std::isfinite(ekf_.last_nis);
 }
 
 Eigen::VectorXd Target::ekf_x() const { return ekf_.x; }
@@ -249,12 +241,14 @@ std::vector<Eigen::Vector4d> Target::armor_xyza_list() const
 
 bool Target::diverged() const
 {
-  auto r_ok = ekf_.x[8] > 0.05 && ekf_.x[8] < 0.5;
-  auto l_ok = ekf_.x[8] + ekf_.x[9] > 0.05 && ekf_.x[8] + ekf_.x[9] < 0.5;
+  if (ekf_.x.size() != 11 || !ekf_.x.allFinite() || !ekf_.P.allFinite()) return true;
+  const double second_radius = radius() + ekf_.x[kRadiusDelta];
+  auto r_ok = radius() > 0.05 && radius() < 0.5;
+  auto l_ok = second_radius > 0.05 && second_radius < 0.5;
 
   if (r_ok && l_ok) return false;
 
-  tools::logger()->debug("[Target] r={:.3f}, l={:.3f}", ekf_.x[8], ekf_.x[9]);
+  tools::logger()->debug("[Target] r={:.3f}, l={:.3f}", radius(), ekf_.x[kRadiusDelta]);
   return true;
 }
 
@@ -278,7 +272,7 @@ Eigen::Vector3d Target::h_armor_xyz(const Eigen::VectorXd & x, int id) const
   auto angle = tools::limit_rad(x[6] + id * 2 * CV_PI / armor_num_);
   auto use_l_h = (armor_num_ == 4) && (id == 1 || id == 3);
 
-  auto r = (use_l_h) ? x[8] + x[9] : x[8];
+  auto r = (use_l_h) ? x[kRadius] + x[kRadiusDelta] : x[kRadius];
   auto armor_x = x[0] - r * std::cos(angle);
   auto armor_y = x[2] - r * std::sin(angle);
   auto armor_z = (use_l_h) ? x[4] + x[10] : x[4];
@@ -291,7 +285,7 @@ Eigen::MatrixXd Target::h_jacobian(const Eigen::VectorXd & x, int id) const
   auto angle = tools::limit_rad(x[6] + id * 2 * CV_PI / armor_num_);
   auto use_l_h = (armor_num_ == 4) && (id == 1 || id == 3);
 
-  auto r = (use_l_h) ? x[8] + x[9] : x[8];
+  auto r = (use_l_h) ? x[kRadius] + x[kRadiusDelta] : x[kRadius];
   auto dx_da = r * std::sin(angle);
   auto dy_da = -r * std::cos(angle);
 

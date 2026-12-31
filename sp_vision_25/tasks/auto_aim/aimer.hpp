@@ -21,8 +21,14 @@ struct AimPoint
 class Aimer
 {
 public:
-  AimPoint debug_aim_point;
+  AimPoint debug_aim_point{false, Eigen::Vector4d::Zero()};
   explicit Aimer(const std::string & config_path);
+  void reset()
+  {
+    lock_id_ = -1;
+    debug_aim_point = {false, Eigen::Vector4d::Zero()};
+  }
+
   io::Command aim(
     std::list<Target> targets, std::chrono::steady_clock::time_point timestamp, double bullet_speed,
     bool to_now = true);
@@ -37,7 +43,7 @@ private:
   double pitch_offset_;
   double comming_angle_;
   double leaving_angle_;
-  double lock_id_ = -1;
+  int lock_id_ = -1;
   double high_speed_delay_time_;
   double low_speed_delay_time_;
   double decision_speed_;

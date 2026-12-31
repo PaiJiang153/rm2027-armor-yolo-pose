@@ -21,6 +21,11 @@ bool Shooter::shoot(
   const std::list<auto_aim::Target> & targets, const Eigen::Vector3d & gimbal_pos)
 {
   if (!command.control || targets.empty() || !auto_fire_) return false;
+  if (!last_command_.control) {
+    // Startup and mode re-entry have no prior command for the stability check.
+    last_command_ = command;
+    return false;
+  }
 
   auto target_x = targets.front().ekf_x()[0];
   auto target_y = targets.front().ekf_x()[2];

@@ -75,6 +75,8 @@ gain: 16
 vid_pid: "2bdf:0001"
 quaternion_canid: 0x100
 bullet_speed_canid: 0x101
+# 该 ID 的有效模式帧超过设定间隔即按空闲处理。单位为毫秒，0 或缺省兼容旧配置。
+mode_heartbeat_timeout_ms: 200
 send_canid: 0xff
 can_interface: "can0"
 com_port: "/dev/gimbal"

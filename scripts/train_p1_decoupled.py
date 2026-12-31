@@ -151,13 +151,13 @@ def augment_digit_batch(x: torch.Tensor) -> torch.Tensor:
     return out
 
 
-def train_digit_cnn(src_ds: Path, out_dir: Path):
+def train_digit_cnn(src_ds: Path, out_dir: Path, device=None):
     print("\n=== Training 32x32 Color-Invariant Digit CNN ===", flush=True)
     x_tr, y_tr = collect_digit_crops(src_ds, "train", min_aspect=0.30)
     x_va, y_va = collect_digit_crops(src_ds, "val", min_aspect=0.35)
     print(f"Digit crops: train={len(x_tr)} {dict(Counter(y_tr.tolist()))} | val={len(x_va)} {dict(Counter(y_va.tolist()))}", flush=True)
 
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    device = torch.device(device or ("cuda" if torch.cuda.is_available() else "cpu"))
     model = TinyArmorDigitCNN(num_classes=4).to(device)
     opt = torch.optim.AdamW(model.parameters(), lr=2e-3, weight_decay=1e-3)
     sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=60)
@@ -199,7 +199,7 @@ def train_digit_cnn(src_ds: Path, out_dir: Path):
     for d in range(4):
         m = (y_va == d)
         per_d[DIGIT_NAMES[d]] = float((preds[m] == d).mean()) if m.any() else 0.0
-    print(f"[OK] Digit CNN Best Unseen Val Acc: {best_acc*100:.2f}% | per-digit: {per_d}", flush=True)
+    print(f"[OK] Digit CNN best validation crop accuracy: {best_acc*100:.2f}% | per-digit: {per_d}", flush=True)
 
     out_dir.mkdir(parents=True, exist_ok=True)
     pt_path = out_dir / "rm2027_digit_cls.pt"
@@ -330,8 +330,9 @@ def eval_decoupled_e2e(pose_pt: Path, digit_onnx: Path, src_8cls_ds: Path, name:
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--v2-work", default="/data/rm2027_armor_pipeline/v2_work")
-    parser.add_argument("--repo", default="/data/rm2027_armor_pipeline/rm2027-armor-yolo-pose")
+    root = Path(__file__).resolve().parents[1]
+    parser.add_argument("--v2-work", default=root.parent / "v2_work")
+    parser.add_argument("--repo", default=root)
     args = parser.parse_args()
 
     v2 = Path(args.v2_work)

@@ -1,0 +1,15 @@
+{
+  "onnx_sha256": "05f43b4ef56f16bbe9b7403f8672b1895c811384e7b122cbc4adf3bfac927a2f",
+  "samples": 80,
+  "input_shape": [
+    1,
+    3,
+    544,
+    960
+  ],
+  "preset": "MIXED",
+  "float_scope": "decode",
+  "ignored_patterns": [
+    ".*/model[.]23/(?!cv[234][.]).*"
+  ]
+}

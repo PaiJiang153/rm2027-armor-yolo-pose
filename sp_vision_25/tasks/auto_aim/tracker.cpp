@@ -2,6 +2,9 @@
 
 #include <yaml-cpp/yaml.h>
 
+#include <algorithm>
+#include <cmath>
+#include <numeric>
 #include <tuple>
 
 #include "tools/logger.hpp"
@@ -27,6 +30,16 @@ Tracker::Tracker(const std::string & config_path, Solver & solver)
 }
 
 std::string Tracker::state() const { return state_; }
+
+void Tracker::reset()
+{
+  state_ = pre_state_ = "lost";
+  target_ = Target{};
+  detect_count_ = temp_lost_count_ = 0;
+  max_temp_lost_count_ = normal_temp_lost_count_;
+  omni_target_priority_ = ArmorPriority::fifth;
+  last_timestamp_ = std::chrono::steady_clock::now();
+}
 
 std::list<Target> Tracker::track(
   std::list<Armor> & armors, std::chrono::steady_clock::time_point t, bool use_enemy_color)
@@ -234,13 +247,11 @@ bool Tracker::set_target(std::list<Armor> & armors, std::chrono::steady_clock::t
 
   // P1/P2: Only initialize a new whole-robot EKF track from a digit-verified front armor,
   // never from an unclassified extreme-yaw side armor (name == not_armor).
-  auto it = std::find_if(armors.begin(), armors.end(), [](const Armor & a) {
-    return a.name != ArmorName::not_armor;
-  });
+  auto it = armors.begin();
+  while (it != armors.end() && (it->name == ArmorName::not_armor || !solver_.solve(*it))) ++it;
   if (it == armors.end()) return false;
 
   auto & armor = *it;
-  solver_.solve(armor);
 
   // 根据兵种优化初始化参数
   auto is_balance = (armor.type == ArmorType::big) &&
@@ -286,7 +297,7 @@ bool Tracker::update_target(std::list<Armor> & armors, std::chrono::steady_clock
   for (auto & armor : armors) {
     if (armor.name != target_.name || armor.type != target_.armor_type) continue;
 
-    solver_.solve(armor);
+    if (!solver_.solve(armor)) continue;
 
     if (is_conv) {
       const double d_xy = std::hypot(armor.xyz_in_world[0] - pred_xc, armor.xyz_in_world[1] - pred_yc);
@@ -294,25 +305,24 @@ bool Tracker::update_target(std::list<Armor> & armors, std::chrono::steady_clock
       if (d_xy > 0.85 || d_z > 0.35) continue;  // Reject distant same-class robot in 3D space
     }
 
-    target_.update(armor);
-    updated_count++;
+    if (target_.update(armor)) updated_count++;
   }
 
   // Pass 2 (P1/P2): 3D physical-space association for unclassified extreme-yaw side armors
   // (name == not_armor, color already matched to enemy_color_).
   // Binds ONLY if the solved 3D armor lies inside this robot's true physical chassis envelope
-  // (0.10m <= r <= 0.55m, |dz| <= 0.25m) — zero cross-robot 2D confusion!
+  // (0.10m <= r <= 0.55m, |dz| <= 0.25m).
   for (auto & armor : armors) {
     if (armor.name != ArmorName::not_armor) continue;
 
     armor.type = target_.armor_type;
-    solver_.solve(armor);
+    if (!solver_.solve(armor)) continue;
 
     const double d_xy = std::hypot(armor.xyz_in_world[0] - pred_xc, armor.xyz_in_world[1] - pred_yc);
     const double d_z = std::abs(armor.xyz_in_world[2] - pred_zc);
     if (d_xy >= 0.10 && d_xy <= 0.55 && d_z <= 0.25) {
+      if (!target_.update(armor)) continue;
       armor.name = target_.name;
-      target_.update(armor);
       updated_count++;
     }
   }

@@ -18,7 +18,8 @@ public:
 
   void set_R_gimbal2world(const Eigen::Quaterniond & q);
 
-  void solve(Armor & armor) const;
+  // Return false and invalidate the pose when the points do not yield a valid PnP solution.
+  bool solve(Armor & armor) const;
 
   std::vector<cv::Point2f> reproject_armor(
     const Eigen::Vector3d & xyz_in_world, double yaw, ArmorType type, ArmorName name) const;
@@ -38,6 +39,7 @@ private:
   std::vector<cv::Point3f> big_armor_points_;
   std::vector<cv::Point3f> small_armor_points_;
 
+  bool solve_pose(Armor & armor) const;
   void optimize_yaw(Armor & armor) const;
 
   double armor_reprojection_error(const Armor & armor, double yaw, const double & inclined) const;

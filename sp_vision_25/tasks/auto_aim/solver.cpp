@@ -2,6 +2,10 @@
 
 #include <yaml-cpp/yaml.h>
 
+#include <algorithm>
+#include <cmath>
+#include <limits>
+#include <stdexcept>
 #include <vector>
 
 #include "tools/logger.hpp"
@@ -28,15 +32,26 @@ Solver::Solver(const std::string & config_path) : R_gimbal2world_(Eigen::Matrix3
 {
   auto yaml = YAML::LoadFile(config_path);
 
-  auto R_gimbal2imubody_data = yaml["R_gimbal2imubody"].as<std::vector<double>>();
-  auto R_camera2gimbal_data = yaml["R_camera2gimbal"].as<std::vector<double>>();
-  auto t_camera2gimbal_data = yaml["t_camera2gimbal"].as<std::vector<double>>();
+  auto calibration = [&](const std::string & key, std::size_t expected) {
+    auto values = yaml[key].as<std::vector<double>>();
+    if (values.size() != expected ||
+        !std::all_of(values.begin(), values.end(), [](double v) { return std::isfinite(v); })) {
+      throw std::invalid_argument("Invalid calibration field " + key);
+    }
+    return values;
+  };
+  auto R_gimbal2imubody_data = calibration("R_gimbal2imubody", 9);
+  auto R_camera2gimbal_data = calibration("R_camera2gimbal", 9);
+  auto t_camera2gimbal_data = calibration("t_camera2gimbal", 3);
   R_gimbal2imubody_ = Eigen::Matrix<double, 3, 3, Eigen::RowMajor>(R_gimbal2imubody_data.data());
   R_camera2gimbal_ = Eigen::Matrix<double, 3, 3, Eigen::RowMajor>(R_camera2gimbal_data.data());
   t_camera2gimbal_ = Eigen::Matrix<double, 3, 1>(t_camera2gimbal_data.data());
 
-  auto camera_matrix_data = yaml["camera_matrix"].as<std::vector<double>>();
-  auto distort_coeffs_data = yaml["distort_coeffs"].as<std::vector<double>>();
+  auto camera_matrix_data = calibration("camera_matrix", 9);
+  auto distort_coeffs_data = calibration("distort_coeffs", 5);
+  if (camera_matrix_data[0] <= 0 || camera_matrix_data[4] <= 0) {
+    throw std::invalid_argument("Focal lengths must be positive");
+  }
   Eigen::Matrix<double, 3, 3, Eigen::RowMajor> camera_matrix(camera_matrix_data.data());
   Eigen::Matrix<double, 1, 5> distort_coeffs(distort_coeffs_data.data());
   cv::eigen2cv(camera_matrix, camera_matrix_);
@@ -47,6 +62,11 @@ Solver::Solver(const std::string & config_path) : R_gimbal2world_(Eigen::Matrix3
   const double big_h = yaml["big_armor_height"] ? yaml["big_armor_height"].as<double>() : LIGHTBAR_LENGTH;
   const double small_h = yaml["small_armor_height"] ? yaml["small_armor_height"].as<double>() : LIGHTBAR_LENGTH;
 
+  for (const auto dimension : {big_w, big_h, small_w, small_h}) {
+    if (!std::isfinite(dimension) || dimension <= 0) {
+      throw std::invalid_argument("Armor dimensions must be finite and positive");
+    }
+  }
   big_armor_points_ = {
     {0, static_cast<float>(big_w / 2.0), static_cast<float>(big_h / 2.0)},
     {0, static_cast<float>(-big_w / 2.0), static_cast<float>(big_h / 2.0)},
@@ -67,40 +87,76 @@ void Solver::set_R_gimbal2world(const Eigen::Quaterniond & q)
   R_gimbal2world_ = R_gimbal2imubody_.transpose() * R_imubody2imuabs * R_gimbal2imubody_;
 }
 
-//solvePnP（获得姿态）
-void Solver::solve(Armor & armor) const
+bool Solver::solve_pose(Armor & armor) const
 {
+  // Some older diagnostic callers ignore the return value. Never leave a stale pose behind.
+  const double invalid = std::numeric_limits<double>::quiet_NaN();
+  armor.xyz_in_gimbal.setConstant(invalid);
+  armor.xyz_in_world.setConstant(invalid);
+  armor.ypr_in_gimbal.setConstant(invalid);
+  armor.ypr_in_world.setConstant(invalid);
+  armor.ypd_in_world.setConstant(invalid);
+  armor.yaw_raw = invalid;
+
+  if (armor.points.size() != 4 || !R_gimbal2world_.allFinite()) return false;
+  for (const auto & point : armor.points) {
+    if (!std::isfinite(point.x) || !std::isfinite(point.y)) return false;
+  }
+  // Clockwise image points TL, TR, BR, BL must form a nondegenerate convex quadrilateral.
+  if (!cv::isContourConvex(armor.points) || cv::contourArea(armor.points, true) <= 0) return false;
+
   const auto & object_points =
     (armor.type == ArmorType::big) ? big_armor_points_ : small_armor_points_;
 
   cv::Vec3d rvec, tvec;
-  cv::solvePnP(
-    object_points, armor.points, camera_matrix_, distort_coeffs_, rvec, tvec, false,
-    cv::SOLVEPNP_IPPE);
-
-  Eigen::Vector3d xyz_in_camera;
-  cv::cv2eigen(tvec, xyz_in_camera);
-  armor.xyz_in_gimbal = R_camera2gimbal_ * xyz_in_camera + t_camera2gimbal_;
-  armor.xyz_in_world = R_gimbal2world_ * armor.xyz_in_gimbal;
-
   cv::Mat rmat;
-  cv::Rodrigues(rvec, rmat);
+  try {
+    if (!cv::solvePnP(
+          object_points, armor.points, camera_matrix_, distort_coeffs_, rvec, tvec, false,
+          cv::SOLVEPNP_IPPE)) return false;
+    if (!cv::checkRange(rvec) || !cv::checkRange(tvec) || tvec[2] <= 0) return false;
+    cv::Rodrigues(rvec, rmat);
+  } catch (const cv::Exception &) {
+    return false;
+  }
+
   Eigen::Matrix3d R_armor2camera;
   cv::cv2eigen(rmat, R_armor2camera);
-  Eigen::Matrix3d R_armor2gimbal = R_camera2gimbal_ * R_armor2camera;
-  Eigen::Matrix3d R_armor2world = R_gimbal2world_ * R_armor2gimbal;
-  armor.ypr_in_gimbal = tools::eulers(R_armor2gimbal, 2, 1, 0);
-  armor.ypr_in_world = tools::eulers(R_armor2world, 2, 1, 0);
+  if (!R_armor2camera.allFinite()) return false;
+  for (const auto & point : object_points) {
+    const double z = tvec[2] + R_armor2camera(2, 1) * point.y + R_armor2camera(2, 2) * point.z;
+    if (!(z > 0)) return false;
+  }
+  Eigen::Vector3d xyz_in_camera;
+  cv::cv2eigen(tvec, xyz_in_camera);
+  const Eigen::Vector3d xyz_gimbal = R_camera2gimbal_ * xyz_in_camera + t_camera2gimbal_;
+  const Eigen::Vector3d xyz_world = R_gimbal2world_ * xyz_gimbal;
+  const Eigen::Matrix3d R_armor2gimbal = R_camera2gimbal_ * R_armor2camera;
+  const Eigen::Matrix3d R_armor2world = R_gimbal2world_ * R_armor2gimbal;
+  const auto ypr_gimbal = tools::eulers(R_armor2gimbal, 2, 1, 0);
+  const auto ypr_world = tools::eulers(R_armor2world, 2, 1, 0);
+  const auto ypd_world = tools::xyz2ypd(xyz_world);
+  if (!xyz_gimbal.allFinite() || !xyz_world.allFinite() || !ypr_gimbal.allFinite() ||
+      !ypr_world.allFinite() || !ypd_world.allFinite() || ypd_world[2] <= 0) return false;
 
-  armor.ypd_in_world = tools::xyz2ypd(armor.xyz_in_world);
+  armor.xyz_in_gimbal = xyz_gimbal;
+  armor.xyz_in_world = xyz_world;
+  armor.ypr_in_gimbal = ypr_gimbal;
+  armor.ypr_in_world = ypr_world;
+  armor.ypd_in_world = ypd_world;
+  armor.yaw_raw = ypr_world[0];
+  return true;
+}
 
+bool Solver::solve(Armor & armor) const
+{
+  if (!solve_pose(armor)) return false;
   // 平衡不做yaw优化，因为pitch假设不成立
   auto is_balance = (armor.type == ArmorType::big) &&
                     (armor.name == ArmorName::three || armor.name == ArmorName::four ||
                      armor.name == ArmorName::five);
-  if (is_balance) return;
-
-  optimize_yaw(armor);
+  if (!is_balance) optimize_yaw(armor);
+  return true;
 }
 
 std::vector<cv::Point2f> Solver::reproject_armor(
@@ -144,31 +200,9 @@ std::vector<cv::Point2f> Solver::reproject_armor(
 
 double Solver::oupost_reprojection_error(Armor armor, const double & pitch)
 {
-  // solve
+  if (!solve_pose(armor)) return std::numeric_limits<double>::infinity();
   const auto & object_points =
     (armor.type == ArmorType::big) ? big_armor_points_ : small_armor_points_;
-
-  cv::Vec3d rvec, tvec;
-  cv::solvePnP(
-    object_points, armor.points, camera_matrix_, distort_coeffs_, rvec, tvec, false,
-    cv::SOLVEPNP_IPPE);
-
-  Eigen::Vector3d xyz_in_camera;
-  cv::cv2eigen(tvec, xyz_in_camera);
-  armor.xyz_in_gimbal = R_camera2gimbal_ * xyz_in_camera + t_camera2gimbal_;
-  armor.xyz_in_world = R_gimbal2world_ * armor.xyz_in_gimbal;
-
-  cv::Mat rmat;
-  cv::Rodrigues(rvec, rmat);
-  Eigen::Matrix3d R_armor2camera;
-  cv::cv2eigen(rmat, R_armor2camera);
-  Eigen::Matrix3d R_armor2gimbal = R_camera2gimbal_ * R_armor2camera;
-  Eigen::Matrix3d R_armor2world = R_gimbal2world_ * R_armor2gimbal;
-  armor.ypr_in_gimbal = tools::eulers(R_armor2gimbal, 2, 1, 0);
-  armor.ypr_in_world = tools::eulers(R_armor2world, 2, 1, 0);
-
-  armor.ypd_in_world = tools::xyz2ypd(armor.xyz_in_world);
-
   auto yaw = armor.ypr_in_world[0];
   auto xyz_in_world = armor.xyz_in_world;
 
@@ -229,7 +263,6 @@ void Solver::optimize_yaw(Armor & armor) const
     }
   }
 
-  armor.yaw_raw = armor.ypr_in_world[0];
   armor.ypr_in_world[0] = best_yaw;
 }
 

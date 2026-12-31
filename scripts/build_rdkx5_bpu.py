@@ -2,6 +2,7 @@
 """Split YOLO11-Pose ONNX into 9 BPU-friendly raw Conv heads, verify numerical equivalence, and compile RDK X5 .bin."""
 
 import argparse
+import json
 import os
 import shutil
 import subprocess
@@ -10,9 +11,12 @@ from pathlib import Path
 
 import cv2
 import numpy as np
-import onnx
-from onnx import TensorProto, helper
-import onnxruntime as ort
+
+if __package__:
+    from .calibration import MANIFEST, calibration_images
+else:
+    from calibration import MANIFEST, calibration_images
+
 
 def make_raw_heads(nc: int):
     return [
@@ -32,15 +36,21 @@ STRIDES = (8, 16, 32)
 
 
 def detect_nc(src_onnx: Path) -> int:
+    import onnx
+
     m = onnx.load(str(src_onnx))
     out_dim = m.graph.output[0].type.tensor_type.shape.dim[1].dim_value
     nc = int(out_dim) - 16  # 4 box + nc cls + 12 kpt
-    assert nc in (2, 8), f"Unexpected output channels {out_dim} (nc={nc}) in {src_onnx}"
+    if nc not in (2, 8):
+        raise ValueError(f"Unexpected output channels {out_dim} (nc={nc}) in {src_onnx}")
     return nc
 
 
 def build_bpu_9head_onnx(src_onnx: Path, dst_onnx: Path) -> int:
     """Extract subgraph ending at the 9 pure-Conv heads and accept NHWC input for RDK X5 hb_mapper."""
+    import onnx
+    from onnx import TensorProto, helper
+
     nc = detect_nc(src_onnx)
     raw_heads = make_raw_heads(nc)
     tmp_extracted = dst_onnx.with_suffix(".nchw.tmp.onnx")
@@ -84,7 +94,7 @@ def build_bpu_9head_onnx(src_onnx: Path, dst_onnx: Path) -> int:
     for _, new_name, shp in raw_heads:
         model.graph.output.append(helper.make_tensor_value_info(new_name, TensorProto.FLOAT, shp))
 
-    # Set opset 11 explicitly and verify
+    # Preserve the source opset. The static V3 export uses opset 12.
     onnx.checker.check_model(model)
     onnx.save(model, str(dst_onnx))
     print(f"[OK] Built 9-head BPU ONNX (nc={nc}): {dst_onnx} (nodes={len(model.graph.node)})", flush=True)
@@ -144,30 +154,48 @@ def decode_9heads_to_yolo(outs, nc: int):
 
 
 def verify_equivalence(orig_onnx: Path, bpu_onnx: Path, sample_img: Path, nc: int):
-    bgr = cv2.imread(str(sample_img))
-    rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
-    f32_nhwc = (rgb.astype(np.float32) / 255.0)[None, ...]
-    f32_nchw = np.ascontiguousarray(f32_nhwc.transpose(0, 3, 1, 2))
+    """Compare a single image or every RGB tensor in a calibration directory on CPU."""
+    import onnxruntime as ort
 
-    s_orig = ort.InferenceSession(str(orig_onnx), providers=["CPUExecutionProvider"])
-    s_bpu = ort.InferenceSession(str(bpu_onnx), providers=["CPUExecutionProvider"])
-
-    ref = s_orig.run(None, {"images": f32_nchw})[0]
-    raw_outs = s_bpu.run(None, {"images": f32_nhwc})
-    dec = decode_9heads_to_yolo(raw_outs, nc)
-
-    diff = np.abs(ref - dec)
-    box_err = float(diff[:, :4, :].max())
-    cls_err = float(diff[:, 4:4 + nc, :].max())
-    kpt_err = float(diff[:, 4 + nc:, :].max())
-    print(f"[VERIFY] {bpu_onnx.name} (nc={nc}) vs orig ONNX max abs diff: box={box_err:.6f} cls={cls_err:.6f} kpt={kpt_err:.6f}", flush=True)
-    if not (box_err < 1e-3 and cls_err < 1e-4 and kpt_err < 1e-3):
-        raise RuntimeError(f"Numerical mismatch! box={box_err} cls={cls_err} kpt={kpt_err}")
+    opts = ort.SessionOptions()
+    opts.intra_op_num_threads = 1
+    opts.inter_op_num_threads = 1
+    s_orig = ort.InferenceSession(str(orig_onnx), opts, providers=["CPUExecutionProvider"])
+    s_bpu = ort.InferenceSession(str(bpu_onnx), opts, providers=["CPUExecutionProvider"])
+    outputs = [(p.name, p.shape) for p in s_bpu.get_outputs()]
+    if outputs != [(name, shape) for _, name, shape in make_raw_heads(nc)]:
+        raise ValueError(f"Unexpected RDK output layout: {outputs}")
+    images = sorted(sample_img.glob("*.rgb")) if sample_img.is_dir() else [sample_img]
+    if not images:
+        raise ValueError(f"No calibration tensors in {sample_img}")
+    maxima = np.zeros(3)
+    for path in images:
+        if path.suffix == ".rgb":
+            rgb = np.fromfile(path, dtype=np.uint8).reshape(640, 640, 3)
+        else:
+            rgb = cv2.cvtColor(cv2.imread(str(path)), cv2.COLOR_BGR2RGB)
+        nhwc = (rgb.astype(np.float32) / 255.0)[None, ...]
+        nchw = np.ascontiguousarray(nhwc.transpose(0, 3, 1, 2))
+        ref = s_orig.run(None, {"images": nchw})[0]
+        dec = decode_9heads_to_yolo(s_bpu.run(None, {"images": nhwc}), nc)
+        if ref.shape != dec.shape:
+            raise ValueError(f"Unexpected YOLO shape: {ref.shape} != {dec.shape}")
+        diff = np.abs(ref - dec)
+        errors = [diff[:, :4].max(), diff[:, 4:4 + nc].max(), diff[:, 4 + nc:].max()]
+        if not np.all(np.less(errors, [1e-3, 1e-4, 1e-3])):
+            raise RuntimeError(f"Numerical mismatch for {path.name} (box, cls, kpt): {errors}")
+        maxima = np.maximum(maxima, errors)
+    print(f"[VERIFY] {bpu_onnx.name} n={len(images)} max abs diff: "
+          f"box={maxima[0]:.6f} cls={maxima[1]:.6f} kpt={maxima[2]:.6f}", flush=True)
+    return {
+        "provider": "CPUExecutionProvider", "samples": len(images), "classes": nc,
+        "outputs": dict(outputs), "max_abs_diff": dict(zip(("box", "cls", "kpt"), maxima.tolist())),
+    }
 
 
 def compile_x5_bin(bpu_onnx: Path, calib_rgb_dir: Path, out_bin: Path, prefix: str, hb_mapper: Path):
-    work = Path(tempfile.mkdtemp(prefix=f"x5_{prefix}_", dir="/data/rm2027_armor_pipeline"))
-    try:
+    with tempfile.TemporaryDirectory(prefix=f"x5_{prefix}_", dir=out_bin.parent) as tmp:
+        work = Path(tmp).resolve()
         yaml_path = work / "mapper.yaml"
         out_dir = work / "output"
         yaml_text = f"""model_parameters:
@@ -200,7 +228,7 @@ compiler_parameters:
         yaml_path.write_text(yaml_text, encoding="utf-8")
         env = os.environ.copy()
         env["PATH"] = f"{hb_mapper.parent}:{env.get('PATH', '')}"
-        env["MPLCONFIGDIR"] = "/tmp/mpl_cache"
+        env["MPLCONFIGDIR"] = str(work / "mpl_cache")
         env["OMP_NUM_THREADS"] = "4"
 
         log_path = out_bin.with_suffix(".compile.log")
@@ -216,10 +244,10 @@ compiler_parameters:
             )
         log_txt = log_path.read_text(encoding="utf-8", errors="replace")
         # Print key summary lines from hb_mapper log
+        keywords = ("BPU", "CPU", "FPS", "latency", "cosine", "ERROR", "Error", "Convert to runtime", "quantized_model")
         for line in log_txt.splitlines():
-            if any(k in line for k in ("BPU", "CPU", "FPS", "latency", "cosine", "ERROR", "Error", "Convert to runtime", "quantized_model")):
-                if len(line) < 220:
-                    print("  " + line, flush=True)
+            if len(line) < 220 and any(k in line for k in keywords):
+                print("  " + line, flush=True)
         if proc.returncode != 0:
             raise RuntimeError(f"hb_mapper failed (rc={proc.returncode}), see {log_path}")
         log_path.unlink(missing_ok=True)
@@ -229,74 +257,70 @@ compiler_parameters:
             raise FileNotFoundError(f"Expected compiled bin not found: {built_bin}")
         shutil.copy2(built_bin, out_bin)
         print(f"[OK] Compiled RDK X5 BPU binary -> {out_bin} ({out_bin.stat().st_size / 1e6:.2f} MB)", flush=True)
-    finally:
-        shutil.rmtree(work, ignore_errors=True)
 
 
 def main():
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--repo", default="/data/rm2027_armor_pipeline/rm2027-armor-yolo-pose")
-    parser.add_argument("--hb-mapper", default="/home/paimiomio/RDK_X5/.cache/mapper/bin/hb_mapper")
-    parser.add_argument("--only-2cls", action="store_true", help="Only compile decoupled 2-class BPU models")
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--repo", type=Path, default=Path(__file__).resolve().parents[1])
+    parser.add_argument("--calib-dir", required=True, type=Path, help="Train-only set built by calibration.py")
+    parser.add_argument("--dataset", type=Path, help="Additionally check current split and source frames")
+    parser.add_argument("--out-dir", required=True, type=Path, help="New directory for 9-head ONNX and X5 binaries")
+    parser.add_argument("--hb-mapper", default=os.environ.get("HB_MAPPER", "hb_mapper"))
+    parser.add_argument("--verify-only", action="store_true",
+                        help="Verify the split with ONNX Runtime CPU and keep calib_rgb/ without calling hb_mapper")
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--only-2cls", action="store_true", help="Only compile decoupled 2-class BPU models")
+    modes.add_argument("--onnx", type=Path, help="Single static 640x640 ONNX model to split")
     args = parser.parse_args()
 
-    repo = Path(args.repo)
-    hb_mapper = Path(args.hb_mapper)
-    calib_jpgs = sorted((repo / "calib_640").glob("*.jpg"))
-    assert len(calib_jpgs) >= 16, "Need calib_640 images"
+    mapper = None if args.verify_only else shutil.which(args.hb_mapper)
+    if not args.verify_only and not mapper:
+        parser.error("Missing hb_mapper. Set --hb-mapper or HB_MAPPER.")
+    if args.verify_only and (args.out_dir / "calib_rgb").exists():
+        parser.error("Refusing to overwrite an existing calib_rgb directory")
+    if args.onnx:
+        targets = [(args.onnx, args.out_dir, args.onnx.stem.removesuffix("_rdkx5_bpu_opset11"))]
+    else:
+        names = ["yolo11n_pose_2cls", "yolo11s_pose_2cls"]
+        if not args.only_2cls:
+            names.extend(["yolo11n_pose", "yolo11s_pose"])
+        targets = [(args.repo / "weights" / name / f"rm2027_{name}_rdkx5_bpu_opset11.onnx",
+                    args.out_dir / name, f"rm2027_{name}") for name in names]
+    for model, directory, _ in targets:
+        if not model.is_file():
+            parser.error(f"Missing ONNX: {model}")
+        if directory.exists() and any(directory.iterdir()):
+            parser.error(f"Refusing to overwrite files in {directory}; choose a new --out-dir")
 
-    # Build raw uint8 RGB calibration directory (640x640x3 .rgb files)
-    calib_rgb_dir = Path("/data/rm2027_armor_pipeline/_bpu_calib_rgb")
-    if calib_rgb_dir.exists():
-        shutil.rmtree(calib_rgb_dir)
-    calib_rgb_dir.mkdir(parents=True)
-    for i, p in enumerate(calib_jpgs[:64]):
-        bgr = cv2.imread(str(p))
-        rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
-        assert rgb.shape == (640, 640, 3) and rgb.dtype == np.uint8
-        rgb.tofile(calib_rgb_dir / f"calib_{i:04d}.rgb")
-    print(f"Prepared {len(list(calib_rgb_dir.glob('*.rgb')))} raw RGB calibration tensors.", flush=True)
+    # Select eight per class across source videos, including R7. Do not slice sorted filenames.
+    images = calibration_images(args.calib_dir, count=64, dataset=args.dataset)
+    args.out_dir.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=args.out_dir, prefix="x5_rgb_") as tmp:
+        rgb_dir = Path(tmp) / "calib_rgb"
+        rgb_dir.mkdir()
+        for i, p in enumerate(images):
+            bgr = cv2.imread(str(p))
+            if bgr is None or bgr.shape != (640, 640, 3):
+                raise ValueError(f"Expected a readable 640x640 image: {p}")
+            cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB).tofile(rgb_dir / f"calib_{i:04d}.rgb")
 
-    targets = [
-        (
-            "rm2027_yolo11n_pose_2cls_x5",
-            repo / "weights/yolo11n_pose_2cls/rm2027_yolo11n_pose_2cls_rdkx5_bpu_opset11.onnx",
-            repo / "weights/yolo11n_pose_2cls/rm2027_yolo11n_pose_2cls_rdkx5_9head.onnx",
-            repo / "weights/yolo11n_pose_2cls/rm2027_yolo11n_pose_2cls_x5.bin",
-        ),
-        (
-            "rm2027_yolo11s_pose_2cls_x5",
-            repo / "weights/yolo11s_pose_2cls/rm2027_yolo11s_pose_2cls_rdkx5_bpu_opset11.onnx",
-            repo / "weights/yolo11s_pose_2cls/rm2027_yolo11s_pose_2cls_rdkx5_9head.onnx",
-            repo / "weights/yolo11s_pose_2cls/rm2027_yolo11s_pose_2cls_x5.bin",
-        ),
-    ]
-    if not args.only_2cls:
-        targets += [
-            (
-                "rm2027_yolo11n_pose_x5",
-                repo / "weights/yolo11n_pose/rm2027_yolo11n_pose_rdkx5_bpu_opset11.onnx",
-                repo / "weights/yolo11n_pose/rm2027_yolo11n_pose_rdkx5_9head.onnx",
-                repo / "weights/yolo11n_pose/rm2027_yolo11n_pose_x5.bin",
-            ),
-            (
-                "rm2027_yolo11s_pose_x5",
-                repo / "weights/yolo11s_pose/rm2027_yolo11s_pose_rdkx5_bpu_opset11.onnx",
-                repo / "weights/yolo11s_pose/rm2027_yolo11s_pose_rdkx5_9head.onnx",
-                repo / "weights/yolo11s_pose/rm2027_yolo11s_pose_x5.bin",
-            ),
-        ]
+        info = json.loads((args.calib_dir / MANIFEST).read_text(encoding="utf-8"))
+        info["samples"] = {p.name: info["samples"][p.name] for p in images}
+        for orig_onnx, directory, name in targets:
+            directory.mkdir(exist_ok=True)
+            (directory / MANIFEST).write_text(json.dumps(info, indent=2) + "\n", encoding="utf-8")
+            bpu_onnx = directory / f"{name}_rdkx5_9head.onnx"
+            out_bin = directory / f"{name}_x5.bin"
+            nc = build_bpu_9head_onnx(orig_onnx, bpu_onnx)
+            result = verify_equivalence(orig_onnx, bpu_onnx, rgb_dir, nc)
+            result["source_images"] = {f"calib_{i:04d}.rgb": p.name for i, p in enumerate(images)}
+            (directory / "verification.json").write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
+            if not args.verify_only:
+                compile_x5_bin(bpu_onnx, rgb_dir, out_bin, f"{name}_x5", Path(mapper).resolve())
+        if args.verify_only:
+            rgb_dir.rename(args.out_dir / "calib_rgb")
 
-    for prefix, orig_onnx, bpu_onnx, out_bin in targets:
-        if not orig_onnx.is_file():
-            print(f"[SKIP] Missing {orig_onnx}", flush=True)
-            continue
-        nc = build_bpu_9head_onnx(orig_onnx, bpu_onnx)
-        verify_equivalence(orig_onnx, bpu_onnx, calib_jpgs[0], nc)
-        compile_x5_bin(bpu_onnx, calib_rgb_dir, out_bin, prefix, hb_mapper)
-
-    shutil.rmtree(calib_rgb_dir, ignore_errors=True)
-    print("\nALL_RDKX5_BPU_DONE", flush=True)
+    print("RDKX5_ONNX_VERIFIED" if args.verify_only else "ALL_RDKX5_BPU_DONE", flush=True)
 
 
 if __name__ == "__main__":

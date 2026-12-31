@@ -1,7 +1,10 @@
 #ifndef AUTO_AIM_MULTITHREAD__HPP
 #define AUTO_AIM_MULTITHREAD__HPP
 
+#include <condition_variable>
+#include <mutex>
 #include <optional>
+#include <thread>
 
 #include "io/cboard.hpp"
 #include "tasks/auto_aim/shooter.hpp"
@@ -22,6 +25,9 @@ public:
     tools::Plotter & plotter, bool debug = false);
 
   ~CommandGener();
+
+  // Discard cached input and relinquish control before switching modes.
+  void reset();
 
   void push(
     const std::list<auto_aim::Target> & targets, const std::chrono::steady_clock::time_point & t,
@@ -47,6 +53,7 @@ private:
   std::condition_variable cv_;
   std::thread thread_;
   bool stop_, debug_;
+  bool reset_pending_ = true;
 
   void generate_command();
 };

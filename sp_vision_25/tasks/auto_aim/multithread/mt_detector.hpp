@@ -22,6 +22,9 @@ public:
 
   void push(cv::Mat img, std::chrono::steady_clock::time_point t);
 
+  bool empty() { return queue_.empty(); }
+  void clear() { queue_.clear(); }
+
   std::tuple<std::list<Armor>, std::chrono::steady_clock::time_point> pop();  //暂时不支持yolov8
 
   std::tuple<cv::Mat, std::list<Armor>, std::chrono::steady_clock::time_point> debug_pop();
@@ -33,7 +36,7 @@ private:
   YOLO yolo_;
 
   tools::ThreadSafeQueue<
-    std::tuple<cv::Mat, std::chrono::steady_clock::time_point, ov::InferRequest>>
+    std::tuple<cv::Mat, std::chrono::steady_clock::time_point, ov::InferRequest, double>>
     queue_{16, [] { tools::logger()->debug("[MultiThreadDetector] queue is full!"); }};
 };
 

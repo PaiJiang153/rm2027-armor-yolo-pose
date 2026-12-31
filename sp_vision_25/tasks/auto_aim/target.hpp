@@ -17,11 +17,11 @@ namespace auto_aim
 class Target
 {
 public:
-  ArmorName name;
-  ArmorType armor_type;
-  ArmorPriority priority;
-  bool jumped;
-  int last_id;  // debug only
+  ArmorName name = ArmorName::not_armor;
+  ArmorType armor_type = ArmorType::small;
+  ArmorPriority priority = ArmorPriority::fifth;
+  bool jumped = false;
+  int last_id = 0;  // debug only
 
   Target() = default;
   Target(
@@ -31,9 +31,11 @@ public:
 
   void predict(std::chrono::steady_clock::time_point t);
   void predict(double dt);
-  void update(const Armor & armor);
+  bool update(const Armor & armor);
 
   Eigen::VectorXd ekf_x() const;
+  double angular_velocity() const { return ekf_.x[kYawRate]; }
+  double radius() const { return ekf_.x[kRadius]; }
   const tools::ExtendedKalmanFilter & ekf() const;
   std::vector<Eigen::Vector4d> armor_xyza_list() const;
 
@@ -46,16 +48,19 @@ public:
   bool checkinit();
 
 private:
-  int armor_num_;
-  int switch_count_;
-  int update_count_;
+  static constexpr int kYawRate = 7;
+  static constexpr int kRadius = 8;
+  static constexpr int kRadiusDelta = 9;
+  int armor_num_ = 0;
+  int switch_count_ = 0;
+  int update_count_ = 0;
 
-  bool is_switch_, is_converged_;
+  bool is_switch_ = false, is_converged_ = false;
 
   tools::ExtendedKalmanFilter ekf_;
   std::chrono::steady_clock::time_point t_;
 
-  void update_ypda(const Armor & armor, int id);  // yaw pitch distance angle
+  bool update_ypda(const Armor & armor, int id);  // yaw pitch distance angle
 
   Eigen::Vector3d h_armor_xyz(const Eigen::VectorXd & x, int id) const;
   Eigen::MatrixXd h_jacobian(const Eigen::VectorXd & x, int id) const;

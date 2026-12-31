@@ -928,6 +928,13 @@ def cmd_export(args):
 
     workdir = Path(args.workdir)
     best_pt = Path(args.weights)
+    # Reject stale or non-training calibration data before writing any model exports.
+    if __package__:
+        from .calibration import prepare_calibration
+    else:
+        from calibration import prepare_calibration
+    prepare_calibration(workdir / "dataset_pose", workdir / "exports" / "calib_640")
+
     out_dir = workdir / "exports" / args.name
     out_dir.mkdir(parents=True, exist_ok=True)
 
@@ -953,31 +960,6 @@ def cmd_export(args):
         shutil.rmtree(dst_ov)
     shutil.move(str(ov_dir), str(dst_ov))
 
-    # 4. Prepare 80 stratified 640x640 calibration images for RDK X5 BPU / Jetson INT8
-    calib_dir = workdir / "exports" / "calib_640"
-    if not calib_dir.exists():
-        calib_dir.mkdir(parents=True, exist_ok=True)
-        val_imgs = sorted((workdir / "dataset_pose" / "images" / "val").glob("*.jpg"))
-        by_cls = defaultdict(list)
-        for p in val_imgs:
-            by_cls[p.name.split("_")[0]].append(p)
-        rng = random.Random(42)
-        picked = []
-        for c in sorted(by_cls.keys()):
-            pool = by_cls[c]
-            rng.shuffle(pool)
-            picked.extend(pool[:10])
-        for p in picked:
-            img = cv2.imread(str(p))
-            if img is None:
-                continue
-            h, w = img.shape[:2]
-            scale = 640.0 / max(h, w)
-            nw, nh = int(w * scale), int(h * scale)
-            canvas = np.zeros((640, 640, 3), dtype=np.uint8)
-            canvas[:nh, :nw] = cv2.resize(img, (nw, nh))
-            cv2.imwrite(str(calib_dir / p.name), canvas, [int(cv2.IMWRITE_JPEG_QUALITY), 95])
-
     for tag, p in [("Jetson TRT opset12", dst_trt), ("RDK X5 BPU opset11", dst_bpu)]:
         om = onnx.load(str(p))
         onnx.checker.check_model(om)
@@ -990,7 +972,9 @@ def cmd_export(args):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--workdir", default="/root/autodl-tmp/rm2027_armor_pipeline")
+    parser.add_argument(
+        "--workdir", default=os.environ.get("RM2027_WORKDIR", str(Path(__file__).resolve().parents[2] / "rm2027_work"))
+    )
     sub = parser.add_subparsers(dest="cmd", required=True)
 
     sub.add_parser("list")

@@ -82,6 +82,8 @@ t_camera2gimbal: [0.094969301833534511, 0.095006290298006682, 0.0509870662917566
 #####-----cboard / gimbal / planner 参数-----#####
 quaternion_canid: 0x100
 bullet_speed_canid: 0x101
+# 该 ID 的有效模式帧超过设定间隔即按空闲处理。单位为毫秒，0 或缺省兼容旧配置。
+mode_heartbeat_timeout_ms: 200
 send_canid: 0xff
 can_interface: "can0"
 com_port: "/dev/gimbal"

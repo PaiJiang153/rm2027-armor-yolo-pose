@@ -12,6 +12,7 @@ class Shooter
 {
 public:
   Shooter(const std::string & config_path);
+  void reset() { last_command_ = {}; }
 
   bool shoot(
     const io::Command & command, const auto_aim::Aimer & aimer,

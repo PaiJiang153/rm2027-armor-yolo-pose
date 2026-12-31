@@ -1,14 +1,17 @@
 #include "cboard.hpp"
 
-#include "tools/math_tools.hpp"
+#include <cstdint>
+#include <limits>
+
 #include "tools/yaml.hpp"
 
 namespace io
 {
 CBoard::CBoard(const std::string & config_path)
-: mode(Mode::idle),
+: bullet_speed(0),
+  mode(Mode::idle),
   shoot_mode(ShootMode::left_shoot),
-  bullet_speed(0),
+  ft_angle(0),
   queue_(5000),
   can_(read_yaml(config_path), std::bind(&CBoard::callback, this, std::placeholders::_1))
 // 注意: callback的运行会早于Cboard构造函数的完成
@@ -44,20 +47,59 @@ Eigen::Quaterniond CBoard::imu_at(std::chrono::steady_clock::time_point timestam
   return q_c;
 }
 
+ControlState CBoard::state_unlocked() const
+{
+  return {mode, bullet_speed, mode_since_, last_heartbeat_, heartbeat_timeout_};
+}
+
+ControlState CBoard::control_state() const
+{
+  std::lock_guard<std::mutex> lock(state_mtx_);
+  return state_unlocked().snapshot(std::chrono::steady_clock::now());
+}
+
+bool CBoard::send_if_current(Command command, Mode expected, ControlState::TimePoint frame) const
+{
+  // Recheck after inference, including a rapid auto -> idle -> auto switch.
+  std::lock_guard<std::mutex> lock(state_mtx_);
+  const auto current = state_unlocked();
+  if (!current.accepts(expected, frame, std::chrono::steady_clock::now())) {
+    send({});
+    return false;
+  }
+  send(command);
+  return true;
+}
+
+can_frame encode_command(canid_t id, const Command & command)
+{
+  can_frame frame{};
+  frame.can_id = id;
+  frame.can_dlc = 8;
+  // Validate before converting to the signed wire format. Preserve truncation toward zero.
+  auto representable = [](double value) {
+    return std::isfinite(value) && value >= std::numeric_limits<std::int16_t>::min() / 1e4 &&
+           value <= std::numeric_limits<std::int16_t>::max() / 1e4;
+  };
+  if (!representable(command.yaw) || !representable(command.pitch)) return frame;
+  auto put = [&](int offset, double value) {
+    const auto bits = static_cast<std::uint16_t>(static_cast<std::int16_t>(value * 1e4));
+    frame.data[offset] = static_cast<std::uint8_t>(bits >> 8);
+    frame.data[offset + 1] = static_cast<std::uint8_t>(bits);
+  };
+  frame.data[0] = command.control;
+  frame.data[1] = command.shoot;
+  put(2, command.yaw);
+  put(4, command.pitch);
+  if (command.horizon_distance >= 0 && representable(command.horizon_distance)) {
+    put(6, command.horizon_distance);
+  }
+  return frame;
+}
+
 void CBoard::send(Command command) const
 {
-  can_frame frame;
-  frame.can_id = send_canid_;
-  frame.can_dlc = 8;
-  frame.data[0] = (command.control) ? 1 : 0;
-  frame.data[1] = (command.shoot) ? 1 : 0;
-  frame.data[2] = (int16_t)(command.yaw * 1e4) >> 8;
-  frame.data[3] = (int16_t)(command.yaw * 1e4);
-  frame.data[4] = (int16_t)(command.pitch * 1e4) >> 8;
-  frame.data[5] = (int16_t)(command.pitch * 1e4);
-  frame.data[6] = (int16_t)(command.horizon_distance * 1e4) >> 8;
-  frame.data[7] = (int16_t)(command.horizon_distance * 1e4);
-
+  auto frame = encode_command(send_canid_, command);
   try {
     can_.write(&frame);
   } catch (const std::exception & e) {
@@ -70,6 +112,7 @@ void CBoard::callback(const can_frame & frame)
   auto timestamp = std::chrono::steady_clock::now();
 
   if (frame.can_id == quaternion_canid_) {
+    if (frame.can_dlc < 8) return;
     auto x = (int16_t)(frame.data[0] << 8 | frame.data[1]) / 1e4;
     auto y = (int16_t)(frame.data[2] << 8 | frame.data[3]) / 1e4;
     auto z = (int16_t)(frame.data[4] << 8 | frame.data[5]) / 1e4;
@@ -84,20 +127,27 @@ void CBoard::callback(const can_frame & frame)
   }
 
   else if (frame.can_id == bullet_speed_canid_) {
+    std::lock_guard<std::mutex> lock(state_mtx_);
+    if (frame.can_dlc < 4 || frame.data[2] >= MODES.size() || frame.data[3] >= SHOOT_MODES.size()) {
+      mode = Mode::idle;
+      bullet_speed = 0;
+      mode_since_ = timestamp;
+      return;
+    }
+    const auto next = Mode(frame.data[2]);
+    mode_since_ = state_unlocked().start_for(next, timestamp);
+    last_heartbeat_ = timestamp;
     bullet_speed = (int16_t)(frame.data[0] << 8 | frame.data[1]) / 1e2;
-    mode = Mode(frame.data[2]);
+    mode = next;
     shoot_mode = ShootMode(frame.data[3]);
-    ft_angle = (int16_t)(frame.data[4] << 8 | frame.data[5]) / 1e4;
+    if (frame.can_dlc >= 6) ft_angle = (int16_t)(frame.data[4] << 8 | frame.data[5]) / 1e4;
 
     // 限制日志输出频率为1Hz
-    static auto last_log_time = std::chrono::steady_clock::time_point::min();
-    auto now = std::chrono::steady_clock::now();
-
-    if (bullet_speed > 0 && tools::delta_time(now, last_log_time) >= 1.0) {
+    if (bullet_speed > 0 && timestamp - last_log_time_ >= std::chrono::seconds(1)) {
       tools::logger()->info(
         "[CBoard] Bullet speed: {:.2f} m/s, Mode: {}, Shoot mode: {}, FT angle: {:.2f} rad",
         bullet_speed, MODES[mode], SHOOT_MODES[shoot_mode], ft_angle);
-      last_log_time = now;
+      last_log_time_ = timestamp;
     }
   }
 }
@@ -110,6 +160,11 @@ std::string CBoard::read_yaml(const std::string & config_path)
   quaternion_canid_ = tools::read<int>(yaml, "quaternion_canid");
   bullet_speed_canid_ = tools::read<int>(yaml, "bullet_speed_canid");
   send_canid_ = tools::read<int>(yaml, "send_canid");
+  if (yaml["mode_heartbeat_timeout_ms"]) {
+    const auto timeout = yaml["mode_heartbeat_timeout_ms"].as<int>();
+    if (timeout < 0) throw std::invalid_argument("mode_heartbeat_timeout_ms must be nonnegative");
+    heartbeat_timeout_ = std::chrono::milliseconds(timeout);
+  }
 
   if (!yaml["can_interface"]) {
     throw std::runtime_error("Missing 'can_interface' in YAML configuration.");
