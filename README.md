@@ -43,26 +43,36 @@
 
 ```text
 .
-├── DEPLOY_GUIDE.md                          # 三端部署与 sp_vision_25 改造详细清单
-├── sp_vision_25/                            # 已完整接入 yolo11_rm2027 后端的同济自瞄工程（可直接编译运行）
-│   ├── tasks/auto_aim/yolos/yolo11_rm2027.{hpp,cpp}  # 8 类 [1,24,8400] 四点 Pose OpenVINO 解码后端
-│   ├── tasks/auto_aim/solver.{hpp,cpp}      # 支持从 YAML 配置 RMU 2027 新装甲板 3D 物理尺寸
-│   ├── configs/rm2027.yaml                  # RMU 2027 开箱即用自瞄配置（同时兼容 standard / mt_standard）
-│   └── tests/rm2027_verify_test.cpp         # 无头 C++ 端到端检测 + PnP 验证程序
+├── DEPLOY_GUIDE.md                          # 三端极致提速部署清单（OpenVINO INT8 / Jetson TRT / RDK X5 BPU）
+├── sp_vision_25/                            # 已完整接入 OpenVINO + Jetson TensorRT 10.x 后端的同济自瞄工程
+│   ├── tasks/auto_aim/yolos/yolo11_rm2027.{hpp,cpp}      # OpenVINO FP16/INT8 8 类四点 Pose 后端
+│   ├── tasks/auto_aim/yolos/yolo11_rm2027_trt.{hpp,cpp}  # Jetson TensorRT 10.x 原生 GPU 后端（自动检测编译）
+│   ├── tasks/auto_aim/solver.{hpp,cpp}                   # 支持从 YAML 配置 RMU 2027 新装甲板 3D 物理尺寸
+│   ├── configs/rm2027.yaml                               # Hasee i7-13700 / Intel OpenVINO 配置
+│   ├── configs/rm2027_jetson_trt.yaml                    # 海康威视 + Jetson Orin Nano Super 8G TensorRT 配置
+│   └── tests/rm2027_verify_test.cpp                      # 无头 C++ 端到端检测 + PnP 验证程序
 ├── scripts/
 │   ├── rm2027_pipeline.py                   # 端到端并行抽帧、标注、划分、训练、评估、导出脚本
-│   └── render_demo_video.py                 # 未见验证视频逐帧推理渲染脚本
+│   ├── render_demo_video.py                 # 未见验证视频逐帧推理渲染脚本
+│   ├── quantize_openvino_int8.py            # OpenVINO NNCF INT8 量化脚本
+│   ├── build_jetson_engine.sh               # Jetson 一键 trtexec FP16 编译与验证脚本
+│   ├── build_rdkx5_bpu.py                   # RDK X5 9 头拆分 + 数值校验 + hb_mapper .bin 编译脚本
+│   └── rdkx5_bpu_infer.py                   # RDK X5 BPU 9 头稀疏 ARM 解码参考实现
 ├── weights/
-│   ├── yolo11s_pose/                        # 高精度主力（推荐 Jetson Orin Nano Super / Intel i7 OpenVINO）
+│   ├── yolo11s_pose/                        # 高精度主力（Jetson / i7 OpenVINO / RDK X5 BPU）
 │   │   ├── rm2027_yolo11s_pose_best.pt
 │   │   ├── rm2027_yolo11s_pose_jetson_trt_opset12.onnx
-│   │   ├── rm2027_yolo11s_pose_rdkx5_bpu_opset11.onnx
-│   │   └── openvino_fp16/                   # best.xml + best.bin (FP16 IR)
-│   └── yolo11n_pose/                        # 极速轻量版（推荐 RDK X5 BPU / 极限帧率 OpenVINO）
+│   │   ├── rm2027_yolo11s_pose_rdkx5_9head.onnx          # RDK X5 纯卷积 9 头 ONNX
+│   │   ├── rm2027_yolo11s_pose_x5.bin                    # RDK X5 BPU 实编二进制 (~13.9ms BPU)
+│   │   ├── openvino_fp16/                                # Intel OpenVINO FP16 IR
+│   │   └── openvino_int8/                                # Intel OpenVINO NNCF INT8 IR (1.82x 提速)
+│   └── yolo11n_pose/                        # 极速轻量版（RDK X5 BPU / 极限帧率 OpenVINO）
 │       ├── rm2027_yolo11n_pose_best.pt
 │       ├── rm2027_yolo11n_pose_jetson_trt_opset12.onnx
-│       ├── rm2027_yolo11n_pose_rdkx5_bpu_opset11.onnx
-│       └── openvino_fp16/                   # best.xml + best.bin (FP16 IR)
+│       ├── rm2027_yolo11n_pose_rdkx5_9head.onnx          # RDK X5 纯卷积 9 头 ONNX
+│       ├── rm2027_yolo11n_pose_x5.bin                    # RDK X5 BPU 实编二进制 (~5.7ms BPU)
+│       ├── openvino_fp16/                                # Intel OpenVINO FP16 IR
+│       └── openvino_int8/                                # Intel OpenVINO NNCF INT8 IR (60.6 FPS 单核)
 ├── calib_640/                               # 80 张分层 640x640 校准图（用于 BPU / INT8 量化）
 └── docs/                                    # 抽检图、评估 JSON、训练曲线与演示视频
 ```

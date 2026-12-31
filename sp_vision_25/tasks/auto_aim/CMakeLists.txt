@@ -12,9 +12,13 @@ find_package(OpenVINO REQUIRED COMPONENTS Runtime)
 
 add_subdirectory(planner/tinympc)
 
-add_library(auto_aim OBJECT 
+find_package(CUDAToolkit QUIET)
+find_library(NVINFER_LIB nvinfer HINTS /usr/lib/aarch64-linux-gnu /usr/lib/x86_64-linux-gnu /usr/local/TensorRT/lib)
+find_path(NVINFER_INCLUDE_DIR NvInfer.h HINTS /usr/include/aarch64-linux-gnu /usr/include/x86_64-linux-gnu /usr/local/TensorRT/include)
+
+set(AUTO_AIM_SRCS
     armor.cpp
-    classifier.cpp 
+    classifier.cpp
     detector.cpp
     solver.cpp
     aimer.cpp
@@ -32,4 +36,18 @@ add_library(auto_aim OBJECT
     planner/planner.cpp
 )
 
+if(CUDAToolkit_FOUND AND NVINFER_LIB AND NVINFER_INCLUDE_DIR)
+    message(STATUS "[auto_aim] TensorRT found (${NVINFER_LIB}) -> enabling yolo11_rm2027_trt backend")
+    list(APPEND AUTO_AIM_SRCS yolos/yolo11_rm2027_trt.cpp)
+else()
+    message(STATUS "[auto_aim] TensorRT not found -> building OpenVINO-only backends")
+endif()
+
+add_library(auto_aim OBJECT ${AUTO_AIM_SRCS})
 target_link_libraries(auto_aim io openvino::runtime tinympcstatic)
+
+if(CUDAToolkit_FOUND AND NVINFER_LIB AND NVINFER_INCLUDE_DIR)
+    target_compile_definitions(auto_aim PUBLIC SP_ENABLE_TENSORRT)
+    target_include_directories(auto_aim PUBLIC ${NVINFER_INCLUDE_DIR})
+    target_link_libraries(auto_aim ${NVINFER_LIB} CUDA::cudart)
+endif()
