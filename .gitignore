@@ -4,3 +4,7 @@ __pycache__/
 tmp_videos/
 runs/
 dataset_pose/
+sp_vision_25/build/
+sp_vision_25/logs/
+sp_vision_25/imgs/
+

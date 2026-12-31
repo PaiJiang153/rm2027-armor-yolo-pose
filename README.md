@@ -44,6 +44,11 @@
 ```text
 .
 ├── DEPLOY_GUIDE.md                          # 三端部署与 sp_vision_25 改造详细清单
+├── sp_vision_25/                            # 已完整接入 yolo11_rm2027 后端的同济自瞄工程（可直接编译运行）
+│   ├── tasks/auto_aim/yolos/yolo11_rm2027.{hpp,cpp}  # 8 类 [1,24,8400] 四点 Pose OpenVINO 解码后端
+│   ├── tasks/auto_aim/solver.{hpp,cpp}      # 支持从 YAML 配置 RMU 2027 新装甲板 3D 物理尺寸
+│   ├── configs/rm2027.yaml                  # RMU 2027 开箱即用自瞄配置（同时兼容 standard / mt_standard）
+│   └── tests/rm2027_verify_test.cpp         # 无头 C++ 端到端检测 + PnP 验证程序
 ├── scripts/
 │   ├── rm2027_pipeline.py                   # 端到端并行抽帧、标注、划分、训练、评估、导出脚本
 │   └── render_demo_video.py                 # 未见验证视频逐帧推理渲染脚本
@@ -60,6 +65,25 @@
 │       └── openvino_fp16/                   # best.xml + best.bin (FP16 IR)
 ├── calib_640/                               # 80 张分层 640x640 校准图（用于 BPU / INT8 量化）
 └── docs/                                    # 抽检图、评估 JSON、训练曲线与演示视频
+```
+
+### 快速编译运行已接入的 `sp_vision_25`（Intel OpenVINO）
+
+```bash
+cd sp_vision_25
+cmake -B build
+cmake --build build --target rm2027_verify_test detector_video_test standard mt_standard -j$(nproc)
+
+# 无头端到端 C++ 验证（OpenVINO 检测 + Solver PnP）
+./build/rm2027_verify_test configs/rm2027.yaml ../calib_640
+
+# 视频可视化测试
+./build/detector_video_test -c=configs/rm2027.yaml ../docs/demo_val_unseen_yolo11s_pose.mp4
+
+# 实车运行（请先在 configs/rm2027.yaml 填入实车相机内参、外参与 2027 新装甲板 LED 框实测宽高）
+./build/standard configs/rm2027.yaml
+# 或多线程版本（MultiThreadDetector 已原生兼容 yolo11_rm2027）：
+./build/mt_standard configs/rm2027.yaml
 ```
 
 ### 输入输出约定
