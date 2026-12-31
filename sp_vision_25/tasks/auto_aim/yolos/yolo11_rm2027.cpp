@@ -41,6 +41,10 @@ YOLO11RM2027::YOLO11RM2027(const std::string & config_path, bool debug) : debug_
     min_confidence_ = yaml["min_confidence"].as<double>();
     score_threshold_ = static_cast<float>(min_confidence_);
   }
+  if (yaml["side_min_confidence"]) {
+    side_score_threshold_ = yaml["side_min_confidence"].as<float>();
+  }
+  side_score_threshold_ = std::min(side_score_threshold_, score_threshold_);
   if (yaml["nms_threshold"]) {
     nms_threshold_ = yaml["nms_threshold"].as<float>();
   }
@@ -156,7 +160,7 @@ std::list<Armor> YOLO11RM2027::parse(
         best_cls = c;
       }
     }
-    if (best_score < score_threshold_) continue;
+    if (best_score < side_score_threshold_) continue;
 
     float cx = row[0];
     float cy = row[1];
@@ -185,19 +189,65 @@ std::list<Armor> YOLO11RM2027::parse(
   }
 
   std::vector<int> indices;
-  cv::dnn::NMSBoxes(boxes, confidences, score_threshold_, nms_threshold_, indices);
+  cv::dnn::NMSBoxes(boxes, confidences, side_score_threshold_, nms_threshold_, indices);
+
+  // Dual-threshold + same-chassis side-armor class inheritance for whole-robot EKF:
+  // 1) Accept all primary detections with conf >= score_threshold_
+  // 2) Recover lower-conf (side_score_threshold_ <= conf < score_threshold_) same-color
+  //    oblique side armors inside a primary armor's chassis neighborhood, inheriting
+  //    the primary's robot number when extreme yaw obscures the digit.
+  std::vector<int> primary_indices;
+  for (const auto & i : indices) {
+    if (confidences[i] >= score_threshold_) primary_indices.push_back(i);
+  }
+
+  auto make_priority = [](int num_id) -> ArmorPriority {
+    if (num_id == 1) return ArmorPriority::first;
+    if (num_id == 3 || num_id == 4) return ArmorPriority::second;
+    return ArmorPriority::third;
+  };
 
   std::list<Armor> armors;
-  for (const auto & i : indices) {
-    auto [color_id, num_id] = kClassToColorNum[ids[i]];
+  auto push_armor = [&](int idx, int color_id, int num_id) {
     if (use_roi_) {
       armors.emplace_back(
-        color_id, num_id, confidences[i], boxes[i], armors_key_points[i], offset_);
+        color_id, num_id, confidences[idx], boxes[idx], armors_key_points[idx], offset_);
     } else {
-      armors.emplace_back(color_id, num_id, confidences[i], boxes[i], armors_key_points[i]);
+      armors.emplace_back(color_id, num_id, confidences[idx], boxes[idx], armors_key_points[idx]);
     }
-    armors.back().class_id = ids[i];
+    armors.back().class_id = ids[idx];
+    armors.back().priority = make_priority(num_id);
     armors.back().center_norm = get_center_norm(bgr_img, armors.back().center);
+  };
+
+  for (const auto & i : primary_indices) {
+    auto [color_id, num_id] = kClassToColorNum[ids[i]];
+    push_armor(i, color_id, num_id);
+  }
+
+  for (const auto & i : indices) {
+    if (confidences[i] >= score_threshold_) continue;
+    auto [c_color, c_num] = kClassToColorNum[ids[i]];
+    const auto & b = boxes[i];
+    const float cx = b.x + 0.5f * b.width;
+    const float cy = b.y + 0.5f * b.height;
+    const float bh = static_cast<float>(std::max(b.height, 1));
+
+    for (const auto & pi : primary_indices) {
+      auto [p_color, p_num] = kClassToColorNum[ids[pi]];
+      if (p_color != c_color) continue;
+      const auto & pb = boxes[pi];
+      const float pcx = pb.x + 0.5f * pb.width;
+      const float pcy = pb.y + 0.5f * pb.height;
+      const float ph = static_cast<float>(std::max(pb.height, 1));
+      const float dx = std::abs(cx - pcx);
+      const float dy = std::abs(cy - pcy);
+      if (bh >= 0.55f * ph && bh <= 1.40f * ph && dy <= 0.70f * ph && dx >= 0.45f * ph && dx <= 4.2f * ph) {
+        // Inherit primary robot's number so Tracker feeds BOTH armors into the same whole-robot EKF
+        push_armor(i, p_color, p_num);
+        break;
+      }
+    }
   }
 
   if (debug_) draw_detections(bgr_img, armors, frame_count);

@@ -33,6 +33,7 @@ private:
 
   float nms_threshold_ = 0.35f;
   float score_threshold_ = 0.50f;
+  float side_score_threshold_ = 0.22f;
   double min_confidence_ = 0.50;
 
   ov::Core core_;

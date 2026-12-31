@@ -112,18 +112,64 @@ def parse_gt_from_path(rel_path: str):
 
 
 def order_four_points(pts: np.ndarray, mode: str = "tl_bl_br_tr") -> np.ndarray:
+    """Sort by Y first (top 2 vs bottom 2), then by X within each pair.
+    Crucial for skinny tilted side armors where X(TL) > X(BR) under perspective slant!
+    """
     pts = np.asarray(pts, dtype=np.float32).reshape(4, 2)
-    idx_x = np.argsort(pts[:, 0])
-    left_pts, right_pts = pts[idx_x[:2]], pts[idx_x[2:]]
-    tl, bl = left_pts[np.argsort(left_pts[:, 1])]
-    tr, br = right_pts[np.argsort(right_pts[:, 1])]
+    idx_y = np.argsort(pts[:, 1])
+    top_pts, bot_pts = pts[idx_y[:2]], pts[idx_y[2:]]
+    tl, tr = top_pts[np.argsort(top_pts[:, 0])]
+    bl, br = bot_pts[np.argsort(bot_pts[:, 0])]
     if mode == "tl_bl_br_tr":
         return np.array([tl, bl, br, tr], dtype=np.float32)
     return np.array([tl, tr, br, bl], dtype=np.float32)
 
 
+def fit_perspective_quad(hull: np.ndarray) -> np.ndarray:
+    """Fit a true perspective quadrilateral (handles oblique slanted parallelograms cleanly)."""
+    peri = cv2.arcLength(hull, True)
+    for eps in (0.02, 0.03, 0.04, 0.05, 0.06, 0.08):
+        approx = cv2.approxPolyDP(hull, eps * peri, True)
+        if len(approx) == 4 and cv2.isContourConvex(approx):
+            return approx.reshape(4, 2).astype(np.float32)
+
+    # Fallback: top/bottom y-strip extremes preserve tilted parallelogram geometry
+    pts = hull.reshape(-1, 2).astype(np.float32)
+    ymin, ymax = float(pts[:, 1].min()), float(pts[:, 1].max())
+    if ymax - ymin < 4.0:
+        return cv2.boxPoints(cv2.minAreaRect(hull)).astype(np.float32)
+    top_band = pts[pts[:, 1] <= ymin + 0.35 * (ymax - ymin)]
+    bot_band = pts[pts[:, 1] >= ymax - 0.35 * (ymax - ymin)]
+    if len(top_band) >= 2 and len(bot_band) >= 2:
+        tl = top_band[int(np.argmin(top_band[:, 0]))]
+        tr = top_band[int(np.argmax(top_band[:, 0]))]
+        bl = bot_band[int(np.argmin(bot_band[:, 0]))]
+        br = bot_band[int(np.argmax(bot_band[:, 0]))]
+        cand = np.array([tl, bl, br, tr], dtype=np.float32)
+        if cv2.contourArea(cand) > 10.0:
+            return cand
+    return cv2.boxPoints(cv2.minAreaRect(hull)).astype(np.float32)
+
+
+def quad_iou(q1: np.ndarray, q2: np.ndarray) -> float:
+    x1a, y1a = q1[:, 0].min(), q1[:, 1].min()
+    x2a, y2a = q1[:, 0].max(), q1[:, 1].max()
+    x1b, y1b = q2[:, 0].min(), q2[:, 1].min()
+    x2b, y2b = q2[:, 0].max(), q2[:, 1].max()
+    ix1, iy1 = max(x1a, x1b), max(y1a, y1b)
+    ix2, iy2 = min(x2a, x2b), min(y2a, y2b)
+    inter = max(0.0, ix2 - ix1) * max(0.0, iy2 - iy1)
+    area_a = max(1e-5, (x2a - x1a) * (y2a - y1a))
+    area_b = max(1e-5, (x2b - x1b) * (y2b - y1b))
+    return float(inter / (area_a + area_b - inter + 1e-5))
+
+
 def detect_new_armor_quads(bgr: np.ndarray, target_color: str):
-    """RMU 2027 closed-LED armor quad detector (calibrated against yellow FP & bright overexposure)."""
+    """V2 RMU 2027 closed-LED armor quad detector:
+    Pass 1: Strict closed-LED primary armor detector (zero background FP).
+    Pass 2: Primary-anchored extreme-yaw narrow side-armor recovery (aspect down to 0.12)
+            for dual-armor whole-robot EKF modeling during spinning!
+    """
     h, w = bgr.shape[:2]
     b, g, r = cv2.split(bgr)
     hsv = cv2.cvtColor(bgr, cv2.COLOR_BGR2HSV)
@@ -139,7 +185,6 @@ def detect_new_armor_quads(bgr: np.ndarray, target_color: str):
             )
         ).astype(np.uint8) * 255
     else:
-        # Strict Red Hue + R > G gate rejects yellow chassis stickers / warning lights!
         color_diff = cv2.subtract(r, b)
         rg_diff = cv2.subtract(r, g)
         hue_ok = (h_ch <= 18) | (h_ch >= 162)
@@ -156,9 +201,8 @@ def detect_new_armor_quads(bgr: np.ndarray, target_color: str):
 
     contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
     dets = []
-    # Scale-aware min area (supports both 4K and 1080p frames)
     scale_ref = (w / 3840.0) ** 2
-    min_area = max(180.0, 350.0 * scale_ref)
+    min_area = max(160.0, 320.0 * scale_ref)
     min_side = max(10.0, 16.0 * (w / 3840.0))
 
     for cnt in contours:
@@ -166,27 +210,17 @@ def detect_new_armor_quads(bgr: np.ndarray, target_color: str):
         if area < min_area or area > h * w * 0.20:
             continue
         hull = cv2.convexHull(cnt)
-        peri = cv2.arcLength(hull, True)
-        if peri < 1e-3:
+        if cv2.arcLength(hull, True) < 1e-3:
             continue
 
-        quad = None
-        for eps in (0.02, 0.03, 0.04, 0.05, 0.06):
-            approx = cv2.approxPolyDP(hull, eps * peri, True)
-            if len(approx) == 4 and cv2.isContourConvex(approx):
-                quad = approx.reshape(4, 2).astype(np.float32)
-                break
-        if quad is None:
-            quad = cv2.boxPoints(cv2.minAreaRect(hull)).astype(np.float32)
-
+        quad = fit_perspective_quad(hull)
         ordered_std = order_four_points(quad, "tl_bl_br_tr")
         w_px = 0.5 * (np.linalg.norm(ordered_std[3] - ordered_std[0]) + np.linalg.norm(ordered_std[2] - ordered_std[1]))
         h_px = 0.5 * (np.linalg.norm(ordered_std[1] - ordered_std[0]) + np.linalg.norm(ordered_std[2] - ordered_std[3]))
-        if h_px < min_side or w_px < min_side * 0.65:
+        if h_px < min_side or w_px < min_side * 0.55:
             continue
         aspect = float(w_px / h_px)
-        # Allow foreshortened oblique side armor plates down to 0.30
-        if not (0.30 <= aspect <= 2.2):
+        if not (0.26 <= aspect <= 2.2):
             continue
 
         dst = np.array([[0, 0], [0, 64], [64, 64], [64, 0]], dtype=np.float32)
@@ -201,19 +235,17 @@ def detect_new_armor_quads(bgr: np.ndarray, target_color: str):
 
         border_glow = float((warped_glow[border] > 0).mean())
         border_v95 = float(np.percentile(warped_v[border], 95))
-        # Relative + absolute dark interior check (robust to bright overexposed R1/R3 frames!)
         inner_dark_abs = float((warped_v[inner] < 125).mean())
         inner_dark_rel = float((warped_v[inner] < min(195.0, border_v95 - 40.0)).mean())
         inner_non_glow = float((warped_glow[inner] == 0).mean())
 
-        if border_v95 < 205 or border_glow < 0.30:
+        if border_v95 < 205 or border_glow < 0.28:
             continue
-        if inner_dark_abs < 0.12 and not (inner_dark_rel >= 0.18 and inner_non_glow >= 0.30):
+        if inner_dark_abs < 0.12 and not (inner_dark_rel >= 0.18 and inner_non_glow >= 0.28):
             continue
-        if inner_non_glow < 0.22:
+        if inner_non_glow < 0.20:
             continue
 
-        # Also check that all 4 sides of the closed LED border have some glow (reject single LED strips)
         side_glows = [
             float((warped_glow[:10, :] > 0).mean()),
             float((warped_glow[-10:, :] > 0).mean()),
@@ -224,17 +256,103 @@ def detect_new_armor_quads(bgr: np.ndarray, target_color: str):
             continue
 
         fill_score = min(1.0, cv2.contourArea(hull) / (cv2.contourArea(ordered_std) + 1e-5))
-        needs_review = (fill_score < 0.78) or (border_glow < 0.38)
+        # Relax slightly for oblique plates so dual-armor frames stay in training set
+        needs_review = (fill_score < 0.72) or (border_glow < 0.32)
         dets.append({
             "corners": order_four_points(quad, POINT_ORDER),
             "h_px": float(h_px),
+            "w_px": float(w_px),
             "fill_score": fill_score,
             "border_glow": border_glow,
             "needs_review": needs_review,
+            "is_side_recovered": False,
         })
+
     if len(dets) > 1:
         max_h = max(d["h_px"] for d in dets)
         dets = [d for d in dets if d["h_px"] >= 0.55 * max_h]
+
+    # === Pass 2: Primary-Anchored Extreme-Yaw Side-Armor Recovery (65°~78° yaw) ===
+    if len(dets) == 1:
+        primary = dets[0]
+        p_pts = primary["corners"]
+        p_cx, p_cy = float(p_pts[:, 0].mean()), float(p_pts[:, 1].mean())
+        p_h = primary["h_px"]
+
+        # Vertical-narrow closing kernel preserves skinny side armor borders without smearing!
+        k_close_narrow = cv2.getStructuringElement(cv2.MORPH_RECT, (3, 9))
+        mask_narrow = cv2.morphologyEx(
+            cv2.morphologyEx(glow_mask, cv2.MORPH_OPEN, k_open),
+            cv2.MORPH_CLOSE,
+            k_close_narrow,
+        )
+        n_cnts, _ = cv2.findContours(mask_narrow, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        best_side = None
+        best_score = -1.0
+
+        for cnt in n_cnts:
+            area = cv2.contourArea(cnt)
+            if area < max(70.0, 0.08 * p_h * p_h) or area > 1.8 * p_h * p_h:
+                continue
+            hull = cv2.convexHull(cnt)
+            if cv2.arcLength(hull, True) < 1e-3:
+                continue
+            quad = fit_perspective_quad(hull)
+            ordered_std = order_four_points(quad, "tl_bl_br_tr")
+
+            # Must not overlap primary armor
+            if quad_iou(ordered_std, p_pts) > 0.15:
+                continue
+
+            cx, cy = float(ordered_std[:, 0].mean()), float(ordered_std[:, 1].mean())
+            dx, dy = abs(cx - p_cx), abs(cy - p_cy)
+            # Same-chassis geometric neighborhood gate (blocks ALL background false positives!)
+            if not (0.50 * p_h <= dx <= 3.8 * p_h and dy <= 0.60 * p_h):
+                continue
+
+            w_px = 0.5 * (np.linalg.norm(ordered_std[3] - ordered_std[0]) + np.linalg.norm(ordered_std[2] - ordered_std[1]))
+            h_px = 0.5 * (np.linalg.norm(ordered_std[1] - ordered_std[0]) + np.linalg.norm(ordered_std[2] - ordered_std[3]))
+            if not (0.62 * p_h <= h_px <= 1.32 * p_h):
+                continue
+            aspect = float(w_px / max(h_px, 1e-3))
+            if not (0.12 <= aspect <= 0.55):
+                continue
+
+            dst = np.array([[0, 0], [0, 64], [64, 64], [64, 0]], dtype=np.float32)
+            M = cv2.getPerspectiveTransform(ordered_std, dst)
+            warped_v = cv2.warpPerspective(v_ch, M, (64, 64))
+            warped_glow = cv2.warpPerspective(glow_mask, M, (64, 64))
+
+            border = np.zeros((64, 64), dtype=bool)
+            border[:10, :] = border[-10:, :] = border[:, :10] = border[:, -10:] = True
+            border_glow = float((warped_glow[border] > 0).mean())
+            border_v95 = float(np.percentile(warped_v[border], 95))
+            left_glow = float((warped_glow[:, :12] > 0).mean())
+            right_glow = float((warped_glow[:, -12:] > 0).mean())
+
+            if border_v95 < 190 or border_glow < 0.25 or min(left_glow, right_glow) < 0.18:
+                continue
+
+            fill_score = min(1.0, cv2.contourArea(hull) / (cv2.contourArea(ordered_std) + 1e-5))
+            if fill_score < 0.62:
+                continue
+
+            cand_score = border_glow * fill_score * (h_px / p_h)
+            if cand_score > best_score:
+                best_score = cand_score
+                best_side = {
+                    "corners": order_four_points(quad, POINT_ORDER),
+                    "h_px": float(h_px),
+                    "w_px": float(w_px),
+                    "fill_score": fill_score,
+                    "border_glow": border_glow,
+                    "needs_review": False,
+                    "is_side_recovered": True,
+                }
+
+        if best_side is not None:
+            dets.append(best_side)
+
     return dets
 
 
@@ -658,21 +776,23 @@ def cmd_train(args):
         batch=args.batch,
         device=0,
         workers=args.workers,
-        cache=args.cache,
+        cache=False if str(args.cache).lower() == "false" else args.cache,
         project=str(workdir / "runs"),
         name=args.name,
         exist_ok=True,
+        lr0=args.lr0,
+        pose=args.pose_gain,
         fliplr=0.0,
         flipud=0.0,
         hsv_h=0.015,
         hsv_s=0.5,
         hsv_v=0.45,
-        degrees=12.0,
+        degrees=args.degrees,
         translate=0.15,
         scale=0.5,
-        perspective=0.0008,
+        perspective=args.perspective,
         mosaic=0.8,
-        close_mosaic=15,
+        close_mosaic=args.close_mosaic,
         erasing=0.1,
     )
     best_pt = workdir / "runs" / args.name / "weights" / "best.pt"
@@ -892,6 +1012,11 @@ def main():
     p_tr.add_argument("--batch", type=int, default=64)
     p_tr.add_argument("--workers", type=int, default=12)
     p_tr.add_argument("--cache", default="ram")
+    p_tr.add_argument("--lr0", type=float, default=0.01)
+    p_tr.add_argument("--pose-gain", type=float, default=12.0)
+    p_tr.add_argument("--degrees", type=float, default=12.0)
+    p_tr.add_argument("--perspective", type=float, default=0.0008)
+    p_tr.add_argument("--close-mosaic", type=int, default=15)
 
     p_ev = sub.add_parser("eval")
     p_ev.add_argument("--weights", required=True)

@@ -48,6 +48,7 @@ private:
 
   float nms_threshold_ = 0.35f;
   float score_threshold_ = 0.50f;
+  float side_score_threshold_ = 0.22f;
 
   cv::Rect roi_;
   cv::Point2f offset_;

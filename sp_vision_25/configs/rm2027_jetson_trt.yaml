@@ -14,6 +14,7 @@ yolov8_model_path: assets/yolov8.xml
 yolov5_model_path: assets/yolov5.xml
 device: CPU
 min_confidence: 0.50
+side_min_confidence: 0.22
 nms_threshold: 0.35
 use_traditional: false
 

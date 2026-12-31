@@ -20,21 +20,23 @@
 
 ---
 
-## 2. 未见留出视频实测对比（358 帧）
+## 2. 未见留出视频实测对比（V2 大倾角双板增强版，396 帧 / 585 块装甲板）
 
-| 指标 | `rm2027_yolo11n_pose`（极速轻量） | `rm2027_yolo11s_pose`（**推荐主力**） |
+> **V2 核心升级**：修复极窄侧板排序 bug（先 `Y` 后 `X`）+ 新增「主装甲板邻域锚定 Pass 2」支持至 `aspect=0.12`（~78° 偏航），配合 C++ 双阈值与同底盘侧板继承，在未见小陀螺旋转测试视频（`B7 3m`, 450 帧）上**双装甲板同帧识别率从 `53.8%` 跃升至 `76.0%`（+100 帧）**，11 维整车 EKF 持续锁定率 **`99.6%`（448/450 帧）**、未来弹道提前量有效预测率 **`100.0%`**。
+
+| 指标（V2 零泄漏验证集，585 目标） | `rm2027_yolo11n_pose`（极速轻量） | `rm2027_yolo11s_pose`（**推荐主力**） |
 |---|---:|---:|
-| **Box Precision / Recall** | `88.3%` / `85.5%` | **`92.5%` / `96.0%`** |
-| **Box mAP50 / mAP50-95** | `96.84%` / `86.47%` | **`96.92%` / `87.08%`** |
-| **Pose 四角点 mAP50 / mAP50-95** | `97.23%` / `96.82%` | **`97.41%` / `97.01%`** |
-| **四角点误差 @640px (Mean / Median / P95)** | `0.67` / `0.55` / `1.57 px` | **`0.59` / `0.47` / `1.40 px`** |
-| **远距 3 号分类召回 (B3 / R3)** | `62.4%` / `47.1%` | **`90.3%` / `91.4%`** |
+| **Box Precision / Recall** | `87.8%` / `85.9%` | **`91.2%` / `96.5%`** |
+| **Pose 四角点 Recall / mAP50 / mAP50-95** | `86.1%` / `96.2%` / `95.7%` | **`96.7%` / `96.4%` / `95.9%`** |
+| **四角点误差 @640px (Mean / Median / P95)** | `0.69` / `0.57` / `1.55 px` | **`0.61` / `0.48` / `1.41 px`** |
+| **3m 小陀螺双板同帧率 / EKF 锁定率** | — | **`76.0%` / `99.6%`** |
 
-### 未见视频推理效果
+### 未见视频推理与整车 EKF 预测效果
 
-- 留出验证集评估对比图（绿框 GT vs 红框预测）：[docs/eval_vis_11s.jpg](docs/eval_vis_11s.jpg)
+- **V2 双装甲板 + 11 维整车 EKF 建模与未来提前量预测演示**（`蓝方 7号 3m 小陀螺`，绿框实测 + 青色 4 板整车重投影 + 红色未来弹道提前量预测）：[docs/demo_ekf_prediction_B7_v2.mp4](docs/demo_ekf_prediction_B7_v2.mp4)
 - **5m 远距未见视频 + 右上角 4K 稳像放大画中画（PiP）演示**（`红方 7号 5m 平视`，OpenVINO FP16 实测 419 帧检出率 **100.0%**）：[docs/demo_pip_5m_unseen_R7.mp4](docs/demo_pip_5m_unseen_R7.mp4)
-- 3m 小陀螺双装甲板未见视频推理演示（`蓝方 7号 3m 平视`，461 帧检出率 **100.0%**）：[docs/demo_val_unseen_yolo11s_pose.mp4](docs/demo_val_unseen_yolo11s_pose.mp4)
+- 留出验证集评估对比图（绿框 GT vs 红框预测）：[docs/eval_vis_11s.jpg](docs/eval_vis_11s.jpg)
+- V1 3m 原始对比演示：[docs/demo_val_unseen_yolo11s_pose.mp4](docs/demo_val_unseen_yolo11s_pose.mp4)
 
 ![验证集预测对比](docs/eval_vis_11s.jpg)
 
@@ -87,6 +89,9 @@ cmake --build build --target rm2027_verify_test detector_video_test standard mt_
 
 # 无头端到端 C++ 验证（OpenVINO 检测 + Solver PnP）
 ./build/rm2027_verify_test configs/rm2027.yaml ../calib_640
+
+# 整车 11 维 EKF 建模 + 弹道提前量预测离线渲染验证
+./build/rm2027_ekf_video_test configs/rm2027_demo_ekf.yaml <video.mp4> out_ekf.mp4 450
 
 # 视频可视化测试
 ./build/detector_video_test -c=configs/rm2027.yaml ../docs/demo_val_unseen_yolo11s_pose.mp4

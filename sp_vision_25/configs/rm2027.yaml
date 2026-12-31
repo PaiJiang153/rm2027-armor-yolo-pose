@@ -16,6 +16,7 @@ yolov5_model_path: assets/yolov5.xml
 # Intel i7-13700 可选 "CPU" 或 "GPU"（UHD 770 核显，或 "AUTO"）
 device: CPU
 min_confidence: 0.50
+side_min_confidence: 0.22
 nms_threshold: 0.35
 use_traditional: false
 

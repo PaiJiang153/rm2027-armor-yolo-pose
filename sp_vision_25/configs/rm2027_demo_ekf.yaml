@@ -1,0 +1,85 @@
+# RMU 2027 整车 11 维 EKF 建模 + 未来提前量预测离线验证配置（适配官方 24mm / 3m 固定三脚架 1280x720 旋转视频）
+enemy_color: "blue"
+
+#####-----神经网络参数-----#####
+yolo_name: yolo11_rm2027
+yolo11_rm2027_model_path: ../weights/yolo11s_pose/openvino_fp16/best.xml
+classify_model: assets/tiny_resnet.onnx
+yolo11_model_path: assets/yolo11.xml
+yolov8_model_path: assets/yolov8.xml
+yolov5_model_path: assets/yolov5.xml
+device: CPU
+min_confidence: 0.50
+side_min_confidence: 0.22
+nms_threshold: 0.35
+use_traditional: false
+
+#####-----RMU 2027 新装甲板 3D 物理尺寸（闭合 LED 外框）-----#####
+small_armor_width: 0.135
+small_armor_height: 0.125
+big_armor_width: 0.230
+big_armor_height: 0.125
+
+roi:
+  x: 0
+  y: 0
+  width: -1
+  height: -1
+use_roi: false
+
+#####-----传统方法占位参数-----#####
+threshold: 150
+max_angle_error: 45
+min_lightbar_ratio: 1.5
+max_lightbar_ratio: 20
+min_lightbar_length: 8
+min_armor_ratio: 1
+max_armor_ratio: 5
+max_side_ratio: 1.5
+max_rectangular_error: 25
+
+#####-----tracker 整车 EKF 参数-----#####
+min_detect_count: 3
+max_temp_lost_count: 15
+outpost_max_temp_lost_count: 75
+
+#####-----aimer 未来预测瞄准参数-----#####
+yaw_offset: 0.0
+pitch_offset: 0.0
+comming_angle: 60
+leaving_angle: 20
+decision_speed: 6
+high_speed_delay_time: 0.030
+low_speed_delay_time: 0.015
+
+#####-----shooter参数-----#####
+first_tolerance: 3
+second_tolerance: 2
+judge_distance: 2
+auto_fire: true
+
+#####-----固定三脚架 24mm 镜头（1280x720 缩放尺度）内参与相机->世界坐标系变换-----#####
+# 相机坐标(X右,Y下,Z前) -> 云台/世界坐标(X前,Y左,Z上)
+R_gimbal2imubody: [1, 0, 0, 0, 1, 0, 0, 0, 1]
+camera_matrix: [853.333, 0, 640.0, 0, 853.333, 360.0, 0, 0, 1]
+distort_coeffs: [0, 0, 0, 0, 0]
+R_camera2gimbal: [0, 0, 1, -1, 0, 0, 0, -1, 0]
+t_camera2gimbal: [0, 0, 0]
+
+camera_name: "hikrobot"
+exposure_ms: 2
+gain: 16
+vid_pid: "2bdf:0001"
+quaternion_canid: 0x100
+bullet_speed_canid: 0x101
+send_canid: 0xff
+can_interface: "can0"
+com_port: "/dev/gimbal"
+
+fire_thresh: 0.003
+max_yaw_acc: 50
+Q_yaw: [9e6, 0]
+R_yaw: [1]
+max_pitch_acc: 100
+Q_pitch: [9e6, 0]
+R_pitch: [1]
