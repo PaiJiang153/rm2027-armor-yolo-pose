@@ -14,20 +14,24 @@ echo "=== [1/3] 锁定 Jetson 25W 高性能模式（如未 root 可手动执行�
 sudo nvpmodel -m 0 2>/dev/null || true
 sudo jetson_clocks 2>/dev/null || true
 
-echo "=== [2/3] 编译 YOLO11s-pose & YOLO11n-pose TensorRT FP16 引擎 ==="
-"$TRTEXEC" \
-  --onnx="$ROOT/weights/yolo11s_pose/rm2027_yolo11s_pose_jetson_trt_opset12.onnx" \
-  --saveEngine="$ROOT/weights/yolo11s_pose/rm2027_yolo11s_pose_fp16.engine" \
-  --fp16 \
-  --shapes=images:1x3x640x640 \
-  --avgRuns=50
-
-"$TRTEXEC" \
-  --onnx="$ROOT/weights/yolo11n_pose/rm2027_yolo11n_pose_jetson_trt_opset12.onnx" \
-  --saveEngine="$ROOT/weights/yolo11n_pose/rm2027_yolo11n_pose_fp16.engine" \
-  --fp16 \
-  --shapes=images:1x3x640x640 \
-  --avgRuns=50
+echo "=== [2/3] 编译解耦 2-Class (推荐) + 经典 8-Class TensorRT FP16 引擎 ==="
+for pair in \
+  "yolo11n_pose_2cls/rm2027_yolo11n_pose_2cls_jetson_trt_opset12.onnx:yolo11n_pose_2cls/rm2027_yolo11n_pose_2cls_fp16.engine" \
+  "yolo11s_pose_2cls/rm2027_yolo11s_pose_2cls_jetson_trt_opset12.onnx:yolo11s_pose_2cls/rm2027_yolo11s_pose_2cls_fp16.engine" \
+  "yolo11s_pose/rm2027_yolo11s_pose_jetson_trt_opset12.onnx:yolo11s_pose/rm2027_yolo11s_pose_fp16.engine" \
+  "yolo11n_pose/rm2027_yolo11n_pose_jetson_trt_opset12.onnx:yolo11n_pose/rm2027_yolo11n_pose_fp16.engine"; do
+  onnx_rel="${pair%%:*}"
+  eng_rel="${pair##*:}"
+  if [[ -f "$ROOT/weights/$onnx_rel" ]]; then
+    echo "--- Building $eng_rel ---"
+    "$TRTEXEC" \
+      --onnx="$ROOT/weights/$onnx_rel" \
+      --saveEngine="$ROOT/weights/$eng_rel" \
+      --fp16 \
+      --shapes=images:1x3x640x640 \
+      --avgRuns=50
+  fi
+done
 
 echo "=== [3/3] 编译 sp_vision_25（自动开启 TensorRT 后端，-j4 防 8G 内存 OOM）==="
 cd "$ROOT/sp_vision_25"

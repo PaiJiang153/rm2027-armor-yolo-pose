@@ -15,20 +15,18 @@ namespace auto_aim
 {
 namespace
 {
-// Mapping for 8 RMU 2027 classes:
-//   0:B1, 1:B3, 2:B4, 3:B7, 4:R1, 5:R3, 6:R4, 7:R7
-// Represented as {color_id (0=blue, 1=red), num_id (0=sentry, 1=one(big), 3=three, 4=four)}
-// matching Armor(color_id, num_id, ...) constructor in armor.cpp.
+// Legacy 8-class mapping: 0:B1, 1:B3, 2:B4, 3:B7, 4:R1, 5:R3, 6:R4, 7:R7
 constexpr std::array<std::pair<int, int>, 8> kClassToColorNum = {{
-  {0, 1},  // 0: B1 (blue, one, big)
-  {0, 3},  // 1: B3 (blue, three, small)
-  {0, 4},  // 2: B4 (blue, four, small)
-  {0, 0},  // 3: B7 (blue, sentry, small)
-  {1, 1},  // 4: R1 (red,  one, big)
-  {1, 3},  // 5: R3 (red,  three, small)
-  {1, 4},  // 6: R4 (red,  four, small)
-  {1, 0},  // 7: R7 (red,  sentry, small)
+  {0, 1}, {0, 3}, {0, 4}, {0, 0},
+  {1, 1}, {1, 3}, {1, 4}, {1, 0},
 }};
+
+ArmorPriority make_priority(int num_id)
+{
+  if (num_id == 1) return ArmorPriority::first;
+  if (num_id == 3 || num_id == 4) return ArmorPriority::second;
+  return ArmorPriority::third;
+}
 }  // namespace
 
 YOLO11RM2027::YOLO11RM2027(const std::string & config_path, bool debug) : debug_(debug)
@@ -45,8 +43,17 @@ YOLO11RM2027::YOLO11RM2027(const std::string & config_path, bool debug) : debug_
     side_score_threshold_ = yaml["side_min_confidence"].as<float>();
   }
   side_score_threshold_ = std::min(side_score_threshold_, score_threshold_);
-  if (yaml["nms_threshold"]) {
-    nms_threshold_ = yaml["nms_threshold"].as<float>();
+  if (yaml["nms_threshold"]) nms_threshold_ = yaml["nms_threshold"].as<float>();
+  if (yaml["digit_min_aspect"]) digit_min_aspect_ = yaml["digit_min_aspect"].as<float>();
+  if (yaml["digit_min_confidence"]) digit_min_confidence_ = yaml["digit_min_confidence"].as<float>();
+
+  if (yaml["digit_cls_model_path"]) {
+    auto dpath = yaml["digit_cls_model_path"].as<std::string>();
+    if (digit_cls_.load(dpath)) {
+      tools::logger()->info("[YOLO11RM2027] loaded decoupled digit classifier: {}", dpath);
+    } else {
+      tools::logger()->warn("[YOLO11RM2027] failed to load digit classifier: {}", dpath);
+    }
   }
 
   int x = 0, y = 0, width = 0, height = 0;
@@ -132,35 +139,38 @@ std::list<Armor> YOLO11RM2027::detect(const cv::Mat & raw_img, int frame_count)
 std::list<Armor> YOLO11RM2027::parse(
   double scale, cv::Mat & output, const cv::Mat & bgr_img, int frame_count)
 {
-  // Expected Ultralytics YOLO11-pose output before transpose: [24, 8400]
-  // After transpose: each row is [cx, cy, w, h, 8 class probs, 4 * (x, y, vis)]
+  // Auto-detect decoupled 2-class mode (cols=18: 4+2+12) vs legacy 8-class mode (cols=24: 4+8+12)
   cv::Mat transposed;
   cv::transpose(output, transposed);
 
-  const int expected_cols = 4 + kClassNum + kNumKpts * kKptDims;
-  if (transposed.cols < expected_cols) {
+  const int class_num = transposed.cols - 4 - kNumKpts * kKptDims;
+  if (class_num != 2 && class_num != 8) {
     tools::logger()->error(
-      "[YOLO11RM2027] unexpected output cols={}, expected >= {}", transposed.cols, expected_cols);
+      "[YOLO11RM2027] unexpected output cols={}, inferred class_num={}", transposed.cols, class_num);
     return {};
   }
+
+  const bool is_decoupled_2cls = (class_num == 2);
+  const float cand_thresh = is_decoupled_2cls ? score_threshold_ : side_score_threshold_;
 
   std::vector<int> ids;
   std::vector<float> confidences;
   std::vector<cv::Rect> boxes;
-  std::vector<std::vector<cv::Point2f>> armors_key_points;
+  std::vector<std::array<cv::Point2f, 4>> raw_kpts_list;
+  std::vector<std::vector<cv::Point2f>> cw_kpts_list;
 
   for (int r = 0; r < transposed.rows; r++) {
     const float * row = transposed.ptr<float>(r);
 
     int best_cls = 0;
     float best_score = row[4];
-    for (int c = 1; c < kClassNum; c++) {
+    for (int c = 1; c < class_num; c++) {
       if (row[4 + c] > best_score) {
         best_score = row[4 + c];
         best_cls = c;
       }
     }
-    if (best_score < side_score_threshold_) continue;
+    if (best_score < cand_thresh) continue;
 
     float cx = row[0];
     float cy = row[1];
@@ -173,7 +183,7 @@ std::list<Armor> YOLO11RM2027::parse(
 
     // Trained keypoint order: 0:TL -> 1:BL -> 2:BR -> 3:TR
     // Convert to sp_vision Solver clockwise order: 0:TL -> 1:TR -> 2:BR -> 3:BL
-    const float * kpt_ptr = row + 4 + kClassNum;
+    const float * kpt_ptr = row + 4 + class_num;
     std::array<cv::Point2f, 4> raw_kpts;
     for (int i = 0; i < kNumKpts; i++) {
       raw_kpts[i] = cv::Point2f(
@@ -185,68 +195,91 @@ std::list<Armor> YOLO11RM2027::parse(
     ids.emplace_back(best_cls);
     confidences.emplace_back(best_score);
     boxes.emplace_back(left, top, width, height);
-    armors_key_points.emplace_back(std::move(ordered_kpts));
+    raw_kpts_list.emplace_back(raw_kpts);
+    cw_kpts_list.emplace_back(std::move(ordered_kpts));
   }
 
   std::vector<int> indices;
-  cv::dnn::NMSBoxes(boxes, confidences, side_score_threshold_, nms_threshold_, indices);
-
-  // Dual-threshold + same-chassis side-armor class inheritance for whole-robot EKF:
-  // 1) Accept all primary detections with conf >= score_threshold_
-  // 2) Recover lower-conf (side_score_threshold_ <= conf < score_threshold_) same-color
-  //    oblique side armors inside a primary armor's chassis neighborhood, inheriting
-  //    the primary's robot number when extreme yaw obscures the digit.
-  std::vector<int> primary_indices;
-  for (const auto & i : indices) {
-    if (confidences[i] >= score_threshold_) primary_indices.push_back(i);
-  }
-
-  auto make_priority = [](int num_id) -> ArmorPriority {
-    if (num_id == 1) return ArmorPriority::first;
-    if (num_id == 3 || num_id == 4) return ArmorPriority::second;
-    return ArmorPriority::third;
-  };
+  cv::dnn::NMSBoxes(boxes, confidences, cand_thresh, nms_threshold_, indices);
 
   std::list<Armor> armors;
-  auto push_armor = [&](int idx, int color_id, int num_id) {
-    if (use_roi_) {
-      armors.emplace_back(
-        color_id, num_id, confidences[idx], boxes[idx], armors_key_points[idx], offset_);
-    } else {
-      armors.emplace_back(color_id, num_id, confidences[idx], boxes[idx], armors_key_points[idx]);
-    }
-    armors.back().class_id = ids[idx];
-    armors.back().priority = make_priority(num_id);
-    armors.back().center_norm = get_center_norm(bgr_img, armors.back().center);
-  };
 
-  for (const auto & i : primary_indices) {
-    auto [color_id, num_id] = kClassToColorNum[ids[i]];
-    push_armor(i, color_id, num_id);
-  }
+  if (is_decoupled_2cls) {
+    // === P1 Decoupled Mode: 2-class (Blue/Red) + 32x32 Digit CNN on front plates ===
+    // Narrow extreme-yaw side plates (aspect < digit_min_aspect_) intentionally keep
+    // name = ArmorName::not_armor so Tracker's P2 3D physical-space association binds them
+    // to the exact tracked robot without 2D cross-robot guessing!
+    for (const auto & i : indices) {
+      const int color_id = ids[i];  // 0=blue, 1=red
+      const auto & rk = raw_kpts_list[i];
+      const float w_px = 0.5f * (cv::norm(rk[3] - rk[0]) + cv::norm(rk[2] - rk[1]));
+      const float h_px = 0.5f * (cv::norm(rk[1] - rk[0]) + cv::norm(rk[2] - rk[3]));
+      const float aspect = w_px / std::max(h_px, 1.0f);
 
-  for (const auto & i : indices) {
-    if (confidences[i] >= score_threshold_) continue;
-    auto [c_color, c_num] = kClassToColorNum[ids[i]];
-    const auto & b = boxes[i];
-    const float cx = b.x + 0.5f * b.width;
-    const float cy = b.y + 0.5f * b.height;
-    const float bh = static_cast<float>(std::max(b.height, 1));
-
-    for (const auto & pi : primary_indices) {
-      auto [p_color, p_num] = kClassToColorNum[ids[pi]];
-      if (p_color != c_color) continue;
-      const auto & pb = boxes[pi];
-      const float pcx = pb.x + 0.5f * pb.width;
-      const float pcy = pb.y + 0.5f * pb.height;
-      const float ph = static_cast<float>(std::max(pb.height, 1));
-      const float dx = std::abs(cx - pcx);
-      const float dy = std::abs(cy - pcy);
-      if (bh >= 0.55f * ph && bh <= 1.40f * ph && dy <= 0.70f * ph && dx >= 0.45f * ph && dx <= 4.2f * ph) {
-        // Inherit primary robot's number so Tracker feeds BOTH armors into the same whole-robot EKF
-        push_armor(i, p_color, p_num);
-        break;
+      int num_id = -1;
+      if (aspect >= digit_min_aspect_ && digit_cls_.is_loaded()) {
+        std::array<cv::Point2f, 4> crop_pts = rk;
+        if (use_roi_) {
+          for (auto & p : crop_pts) p += offset_;
+        }
+        auto [pred_num, digit_prob] = digit_cls_.classify(bgr_img, crop_pts);
+        if (digit_prob >= digit_min_confidence_) {
+          num_id = pred_num;
+        }
       }
+
+      if (num_id >= 0) {
+        if (use_roi_) {
+          armors.emplace_back(color_id, num_id, confidences[i], boxes[i], cw_kpts_list[i], offset_);
+        } else {
+          armors.emplace_back(color_id, num_id, confidences[i], boxes[i], cw_kpts_list[i]);
+        }
+        armors.back().priority = make_priority(num_id);
+      } else {
+        // Unclassified narrow side plate: keep exact color + 4 corners, mark name=not_armor
+        if (use_roi_) {
+          armors.emplace_back(color_id, 0, confidences[i], boxes[i], cw_kpts_list[i], offset_);
+        } else {
+          armors.emplace_back(color_id, 0, confidences[i], boxes[i], cw_kpts_list[i]);
+        }
+        armors.back().name = ArmorName::not_armor;
+        armors.back().priority = ArmorPriority::fifth;
+      }
+      armors.back().class_id = color_id;
+      armors.back().center_norm = get_center_norm(bgr_img, armors.back().center);
+    }
+  } else {
+    // === Legacy 8-class Mode (backward compatible) ===
+    std::vector<int> primary_indices;
+    for (const auto & i : indices) {
+      if (confidences[i] >= score_threshold_) primary_indices.push_back(i);
+    }
+    auto push_armor = [&](int idx, int color_id, int num_id) {
+      if (use_roi_) {
+        armors.emplace_back(color_id, num_id, confidences[idx], boxes[idx], cw_kpts_list[idx], offset_);
+      } else {
+        armors.emplace_back(color_id, num_id, confidences[idx], boxes[idx], cw_kpts_list[idx]);
+      }
+      armors.back().class_id = ids[idx];
+      armors.back().priority = make_priority(num_id);
+      armors.back().center_norm = get_center_norm(bgr_img, armors.back().center);
+    };
+    for (const auto & i : primary_indices) {
+      auto [color_id, num_id] = kClassToColorNum[ids[i]];
+      push_armor(i, color_id, num_id);
+    }
+    for (const auto & i : indices) {
+      if (confidences[i] >= score_threshold_) continue;
+      auto [c_color, c_num] = kClassToColorNum[ids[i]];
+      if (use_roi_) {
+        armors.emplace_back(c_color, 0, confidences[i], boxes[i], cw_kpts_list[i], offset_);
+      } else {
+        armors.emplace_back(c_color, 0, confidences[i], boxes[i], cw_kpts_list[i]);
+      }
+      armors.back().name = ArmorName::not_armor;
+      armors.back().priority = ArmorPriority::fifth;
+      armors.back().class_id = ids[i];
+      armors.back().center_norm = get_center_norm(bgr_img, armors.back().center);
     }
   }
 

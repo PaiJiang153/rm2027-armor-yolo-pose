@@ -1,0 +1,59 @@
+{
+  "name": "rm2027_yolo11s_pose_2cls",
+  "total_gt": 585,
+  "color_loc_recall": 0.9829059829059829,
+  "front_8cls_e2e_recall": 0.9941747572815534,
+  "corner_err_640_mean_px": 0.5833571553230286,
+  "corner_err_640_median_px": 0.45210567116737366,
+  "corner_err_640_p95_px": 1.3828349113464355,
+  "per_class": {
+    "B1": {
+      "gt": 85,
+      "color_loc_recall": 1.0,
+      "front_gt": 74,
+      "front_8cls_recall": 1.0
+    },
+    "B3": {
+      "gt": 103,
+      "color_loc_recall": 0.970873786407767,
+      "front_gt": 92,
+      "front_8cls_recall": 1.0
+    },
+    "B4": {
+      "gt": 46,
+      "color_loc_recall": 1.0,
+      "front_gt": 43,
+      "front_8cls_recall": 1.0
+    },
+    "B7": {
+      "gt": 59,
+      "color_loc_recall": 1.0,
+      "front_gt": 46,
+      "front_8cls_recall": 1.0
+    },
+    "R1": {
+      "gt": 88,
+      "color_loc_recall": 0.9431818181818182,
+      "front_gt": 74,
+      "front_8cls_recall": 0.9864864864864865
+    },
+    "R3": {
+      "gt": 82,
+      "color_loc_recall": 1.0,
+      "front_gt": 73,
+      "front_8cls_recall": 1.0
+    },
+    "R4": {
+      "gt": 65,
+      "color_loc_recall": 0.9692307692307692,
+      "front_gt": 62,
+      "front_8cls_recall": 0.967741935483871
+    },
+    "R7": {
+      "gt": 57,
+      "color_loc_recall": 1.0,
+      "front_gt": 51,
+      "front_8cls_recall": 1.0
+    }
+  }
+}

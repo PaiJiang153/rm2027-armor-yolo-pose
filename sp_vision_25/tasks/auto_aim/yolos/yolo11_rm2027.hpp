@@ -9,6 +9,7 @@
 
 #include "tasks/auto_aim/armor.hpp"
 #include "tasks/auto_aim/yolo.hpp"
+#include "tasks/auto_aim/yolos/rm2027_digit_classifier.hpp"
 
 namespace auto_aim
 {
@@ -27,17 +28,19 @@ private:
   std::string save_path_;
   bool debug_, use_roi_;
 
-  static constexpr int kClassNum = 8;  // 0:B1, 1:B3, 2:B4, 3:B7, 4:R1, 5:R3, 6:R4, 7:R7
   static constexpr int kNumKpts = 4;
   static constexpr int kKptDims = 3;  // (x, y, visibility)
 
   float nms_threshold_ = 0.35f;
   float score_threshold_ = 0.50f;
   float side_score_threshold_ = 0.22f;
+  float digit_min_aspect_ = 0.40f;
+  float digit_min_confidence_ = 0.55f;
   double min_confidence_ = 0.50;
 
   ov::Core core_;
   ov::CompiledModel compiled_model_;
+  RM2027DigitClassifier digit_cls_;
 
   cv::Rect roi_;
   cv::Point2f offset_;

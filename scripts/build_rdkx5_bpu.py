@@ -14,28 +14,41 @@ import onnx
 from onnx import TensorProto, helper
 import onnxruntime as ort
 
-RAW_HEADS = [
-    ("/model.23/cv2.0/cv2.0.2/Conv_output_0", "box_s8",  [1, 64, 80, 80]),
-    ("/model.23/cv3.0/cv3.0.2/Conv_output_0", "cls_s8",  [1, 8,  80, 80]),
-    ("/model.23/cv4.0/cv4.0.2/Conv_output_0", "kpt_s8",  [1, 12, 80, 80]),
-    ("/model.23/cv2.1/cv2.1.2/Conv_output_0", "box_s16", [1, 64, 40, 40]),
-    ("/model.23/cv3.1/cv3.1.2/Conv_output_0", "cls_s16", [1, 8,  40, 40]),
-    ("/model.23/cv4.1/cv4.1.2/Conv_output_0", "kpt_s16", [1, 12, 40, 40]),
-    ("/model.23/cv2.2/cv2.2.2/Conv_output_0", "box_s32", [1, 64, 20, 20]),
-    ("/model.23/cv3.2/cv3.2.2/Conv_output_0", "cls_s32", [1, 8,  20, 20]),
-    ("/model.23/cv4.2/cv4.2.2/Conv_output_0", "kpt_s32", [1, 12, 20, 20]),
-]
+def make_raw_heads(nc: int):
+    return [
+        ("/model.23/cv2.0/cv2.0.2/Conv_output_0", "box_s8",  [1, 64, 80, 80]),
+        ("/model.23/cv3.0/cv3.0.2/Conv_output_0", "cls_s8",  [1, nc, 80, 80]),
+        ("/model.23/cv4.0/cv4.0.2/Conv_output_0", "kpt_s8",  [1, 12, 80, 80]),
+        ("/model.23/cv2.1/cv2.1.2/Conv_output_0", "box_s16", [1, 64, 40, 40]),
+        ("/model.23/cv3.1/cv3.1.2/Conv_output_0", "cls_s16", [1, nc, 40, 40]),
+        ("/model.23/cv4.1/cv4.1.2/Conv_output_0", "kpt_s16", [1, 12, 40, 40]),
+        ("/model.23/cv2.2/cv2.2.2/Conv_output_0", "box_s32", [1, 64, 20, 20]),
+        ("/model.23/cv3.2/cv3.2.2/Conv_output_0", "cls_s32", [1, nc, 20, 20]),
+        ("/model.23/cv4.2/cv4.2.2/Conv_output_0", "kpt_s32", [1, 12, 20, 20]),
+    ]
+
+
 STRIDES = (8, 16, 32)
 
 
-def build_bpu_9head_onnx(src_onnx: Path, dst_onnx: Path):
+def detect_nc(src_onnx: Path) -> int:
+    m = onnx.load(str(src_onnx))
+    out_dim = m.graph.output[0].type.tensor_type.shape.dim[1].dim_value
+    nc = int(out_dim) - 16  # 4 box + nc cls + 12 kpt
+    assert nc in (2, 8), f"Unexpected output channels {out_dim} (nc={nc}) in {src_onnx}"
+    return nc
+
+
+def build_bpu_9head_onnx(src_onnx: Path, dst_onnx: Path) -> int:
     """Extract subgraph ending at the 9 pure-Conv heads and accept NHWC input for RDK X5 hb_mapper."""
+    nc = detect_nc(src_onnx)
+    raw_heads = make_raw_heads(nc)
     tmp_extracted = dst_onnx.with_suffix(".nchw.tmp.onnx")
     onnx.utils.extract_model(
         str(src_onnx),
         str(tmp_extracted),
         input_names=["images"],
-        output_names=[old for old, _, _ in RAW_HEADS],
+        output_names=[old for old, _, _ in raw_heads],
     )
     model = onnx.load(str(tmp_extracted))
     tmp_extracted.unlink(missing_ok=True)
@@ -57,8 +70,7 @@ def build_bpu_9head_onnx(src_onnx: Path, dst_onnx: Path):
     model.graph.node.insert(0, tr_node)
 
     # 2. Rename outputs cleanly and set explicit static shapes
-    rename_map = {old: new for old, new, _ in RAW_HEADS}
-    shape_map = {new: shp for _, new, shp in RAW_HEADS}
+    rename_map = {old: new for old, new, _ in raw_heads}
 
     for n in model.graph.node:
         for i, out in enumerate(n.output):
@@ -69,23 +81,24 @@ def build_bpu_9head_onnx(src_onnx: Path, dst_onnx: Path):
                 n.input[i] = rename_map[inp]
 
     del model.graph.output[:]
-    for _, new_name, shp in RAW_HEADS:
+    for _, new_name, shp in raw_heads:
         model.graph.output.append(helper.make_tensor_value_info(new_name, TensorProto.FLOAT, shp))
 
     # Set opset 11 explicitly and verify
     onnx.checker.check_model(model)
     onnx.save(model, str(dst_onnx))
-    print(f"[OK] Built 9-head BPU ONNX: {dst_onnx} (nodes={len(model.graph.node)})", flush=True)
+    print(f"[OK] Built 9-head BPU ONNX (nc={nc}): {dst_onnx} (nodes={len(model.graph.node)})", flush=True)
+    return nc
 
 
-def decode_9heads_to_yolo24(outs):
-    """Exact ARM/CPU decode of 9 raw BPU Conv heads back to standard [1, 24, 8400] YOLO11-Pose format."""
+def decode_9heads_to_yolo(outs, nc: int):
+    """Exact ARM/CPU decode of 9 raw BPU Conv heads back to standard [1, 4+nc+12, 8400] YOLO11-Pose format."""
     all_box, all_cls, all_kpt = [], [], []
     bins = np.arange(16, dtype=np.float32)
 
     for si, stride in enumerate(STRIDES):
         box_raw = outs[si * 3 + 0][0]  # [64, H, W]
-        cls_raw = outs[si * 3 + 1][0]  # [8, H, W]
+        cls_raw = outs[si * 3 + 1][0]  # [nc, H, W]
         kpt_raw = outs[si * 3 + 2][0]  # [12, H, W]
         _, H, W = box_raw.shape
 
@@ -110,8 +123,8 @@ def decode_9heads_to_yolo24(outs):
         bh = y2 - y1
         all_box.append(np.stack([cx, cy, bw, bh], axis=0))  # [4, N]
 
-        # 2. Class sigmoid: [8, N]
-        c = cls_raw.reshape(8, -1)
+        # 2. Class sigmoid: [nc, N]
+        c = cls_raw.reshape(nc, -1)
         c_prob = 1.0 / (1.0 + np.exp(-np.clip(c, -60, 60)))
         all_cls.append(c_prob)
 
@@ -122,15 +135,15 @@ def decode_9heads_to_yolo24(outs):
         k[:, 2, :] = 1.0 / (1.0 + np.exp(-np.clip(k[:, 2, :], -60, 60)))
         all_kpt.append(k.reshape(12, -1))
 
-    out24 = np.concatenate([
+    out = np.concatenate([
         np.concatenate(all_box, axis=1),
         np.concatenate(all_cls, axis=1),
         np.concatenate(all_kpt, axis=1),
-    ], axis=0)[None, ...]  # [1, 24, 8400]
-    return out24
+    ], axis=0)[None, ...]  # [1, 4+nc+12, 8400]
+    return out
 
 
-def verify_equivalence(orig_onnx: Path, bpu_onnx: Path, sample_img: Path):
+def verify_equivalence(orig_onnx: Path, bpu_onnx: Path, sample_img: Path, nc: int):
     bgr = cv2.imread(str(sample_img))
     rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
     f32_nhwc = (rgb.astype(np.float32) / 255.0)[None, ...]
@@ -141,13 +154,13 @@ def verify_equivalence(orig_onnx: Path, bpu_onnx: Path, sample_img: Path):
 
     ref = s_orig.run(None, {"images": f32_nchw})[0]
     raw_outs = s_bpu.run(None, {"images": f32_nhwc})
-    dec = decode_9heads_to_yolo24(raw_outs)
+    dec = decode_9heads_to_yolo(raw_outs, nc)
 
     diff = np.abs(ref - dec)
     box_err = float(diff[:, :4, :].max())
-    cls_err = float(diff[:, 4:12, :].max())
-    kpt_err = float(diff[:, 12:, :].max())
-    print(f"[VERIFY] {bpu_onnx.name} vs orig ONNX max abs diff: box={box_err:.6f} cls={cls_err:.6f} kpt={kpt_err:.6f}", flush=True)
+    cls_err = float(diff[:, 4:4 + nc, :].max())
+    kpt_err = float(diff[:, 4 + nc:, :].max())
+    print(f"[VERIFY] {bpu_onnx.name} (nc={nc}) vs orig ONNX max abs diff: box={box_err:.6f} cls={cls_err:.6f} kpt={kpt_err:.6f}", flush=True)
     if not (box_err < 1e-3 and cls_err < 1e-4 and kpt_err < 1e-3):
         raise RuntimeError(f"Numerical mismatch! box={box_err} cls={cls_err} kpt={kpt_err}")
 
@@ -209,6 +222,7 @@ compiler_parameters:
                     print("  " + line, flush=True)
         if proc.returncode != 0:
             raise RuntimeError(f"hb_mapper failed (rc={proc.returncode}), see {log_path}")
+        log_path.unlink(missing_ok=True)
 
         built_bin = out_dir / f"{prefix}.bin"
         if not built_bin.is_file():
@@ -223,6 +237,7 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--repo", default="/data/rm2027_armor_pipeline/rm2027-armor-yolo-pose")
     parser.add_argument("--hb-mapper", default="/home/paimiomio/RDK_X5/.cache/mapper/bin/hb_mapper")
+    parser.add_argument("--only-2cls", action="store_true", help="Only compile decoupled 2-class BPU models")
     args = parser.parse_args()
 
     repo = Path(args.repo)
@@ -244,22 +259,40 @@ def main():
 
     targets = [
         (
-            "rm2027_yolo11n_pose_x5",
-            repo / "weights/yolo11n_pose/rm2027_yolo11n_pose_rdkx5_bpu_opset11.onnx",
-            repo / "weights/yolo11n_pose/rm2027_yolo11n_pose_rdkx5_9head.onnx",
-            repo / "weights/yolo11n_pose/rm2027_yolo11n_pose_x5.bin",
+            "rm2027_yolo11n_pose_2cls_x5",
+            repo / "weights/yolo11n_pose_2cls/rm2027_yolo11n_pose_2cls_rdkx5_bpu_opset11.onnx",
+            repo / "weights/yolo11n_pose_2cls/rm2027_yolo11n_pose_2cls_rdkx5_9head.onnx",
+            repo / "weights/yolo11n_pose_2cls/rm2027_yolo11n_pose_2cls_x5.bin",
         ),
         (
-            "rm2027_yolo11s_pose_x5",
-            repo / "weights/yolo11s_pose/rm2027_yolo11s_pose_rdkx5_bpu_opset11.onnx",
-            repo / "weights/yolo11s_pose/rm2027_yolo11s_pose_rdkx5_9head.onnx",
-            repo / "weights/yolo11s_pose/rm2027_yolo11s_pose_x5.bin",
+            "rm2027_yolo11s_pose_2cls_x5",
+            repo / "weights/yolo11s_pose_2cls/rm2027_yolo11s_pose_2cls_rdkx5_bpu_opset11.onnx",
+            repo / "weights/yolo11s_pose_2cls/rm2027_yolo11s_pose_2cls_rdkx5_9head.onnx",
+            repo / "weights/yolo11s_pose_2cls/rm2027_yolo11s_pose_2cls_x5.bin",
         ),
     ]
+    if not args.only_2cls:
+        targets += [
+            (
+                "rm2027_yolo11n_pose_x5",
+                repo / "weights/yolo11n_pose/rm2027_yolo11n_pose_rdkx5_bpu_opset11.onnx",
+                repo / "weights/yolo11n_pose/rm2027_yolo11n_pose_rdkx5_9head.onnx",
+                repo / "weights/yolo11n_pose/rm2027_yolo11n_pose_x5.bin",
+            ),
+            (
+                "rm2027_yolo11s_pose_x5",
+                repo / "weights/yolo11s_pose/rm2027_yolo11s_pose_rdkx5_bpu_opset11.onnx",
+                repo / "weights/yolo11s_pose/rm2027_yolo11s_pose_rdkx5_9head.onnx",
+                repo / "weights/yolo11s_pose/rm2027_yolo11s_pose_x5.bin",
+            ),
+        ]
 
     for prefix, orig_onnx, bpu_onnx, out_bin in targets:
-        build_bpu_9head_onnx(orig_onnx, bpu_onnx)
-        verify_equivalence(orig_onnx, bpu_onnx, calib_jpgs[0])
+        if not orig_onnx.is_file():
+            print(f"[SKIP] Missing {orig_onnx}", flush=True)
+            continue
+        nc = build_bpu_9head_onnx(orig_onnx, bpu_onnx)
+        verify_equivalence(orig_onnx, bpu_onnx, calib_jpgs[0], nc)
         compile_x5_bin(bpu_onnx, calib_rgb_dir, out_bin, prefix, hb_mapper)
 
     shutil.rmtree(calib_rgb_dir, ignore_errors=True)

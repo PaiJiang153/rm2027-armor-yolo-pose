@@ -4,10 +4,13 @@ enemy_color: "blue"
 
 #####-----神经网络参数-----#####
 yolo_name: yolo11_rm2027
-# 推荐主力（高精度）：yolo11s-pose OpenVINO FP16
-yolo11_rm2027_model_path: ../weights/yolo11s_pose/openvino_fp16/best.xml
-# 极限帧率备选：
-# yolo11_rm2027_model_path: ../weights/yolo11n_pose/openvino_fp16/best.xml
+# P1+P2 解耦架构（推荐）：2 类红蓝四点 Pose + 161KB 透视矫正数字 CNN（极窄侧板走 3D 物理空间关联）
+yolo11_rm2027_model_path: ../weights/yolo11n_pose_2cls/openvino_fp16/best.xml
+# 高精度备选：../weights/yolo11s_pose_2cls/openvino_fp16/best.xml
+# 极限单核 CPU 备选：../weights/yolo11n_pose_2cls/openvino_int8/best.xml
+digit_cls_model_path: ../weights/digit_cls/rm2027_digit_cls.onnx
+digit_min_aspect: 0.40
+digit_min_confidence: 0.55
 
 classify_model: assets/tiny_resnet.onnx
 yolo11_model_path: assets/yolo11.xml
@@ -16,7 +19,7 @@ yolov5_model_path: assets/yolov5.xml
 # Intel i7-13700 可选 "CPU" 或 "GPU"（UHD 770 核显，或 "AUTO"）
 device: CPU
 min_confidence: 0.50
-side_min_confidence: 0.22
+side_min_confidence: 0.38
 nms_threshold: 0.35
 use_traditional: false
 

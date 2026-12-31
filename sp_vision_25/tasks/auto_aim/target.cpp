@@ -191,9 +191,18 @@ void Target::update_ypda(const Armor & armor, int id)
   // Eigen::VectorXd R_dig{{4e-3, 4e-3, 1, 9e-2}};
   auto center_yaw = std::atan2(armor.xyz_in_world[1], armor.xyz_in_world[0]);
   auto delta_angle = tools::limit_rad(armor.ypr_in_world[0] - center_yaw);
-  Eigen::VectorXd R_dig{
-    {4e-3, 4e-3, log(std::abs(delta_angle) + 1) + 1,
-     log(std::abs(armor.ypd_in_world[2]) + 1) / 200 + 9e-2}};
+
+  // P2: Oblique-aspect adaptive observation variance R(aspect).
+  // When foreshortened side armor has aspect < 0.45, PnP yaw variance scales as ~1/cos^2(theta).
+  // Keep bearing (ypd[0], ypd[1]) tight to lock 3D chassis radius while downweighting noisy oblique yaw/depth.
+  double oblique_scale = 1.0;
+  if (armor.ratio > 0.05 && armor.ratio < 0.45) {
+    const double inv = 0.45 / std::max(armor.ratio, 0.14);
+    oblique_scale = inv * inv;  // 1.0 at aspect=0.45 -> ~10.3x at aspect=0.14
+  }
+  const double r_dist = (log(std::abs(delta_angle) + 1) + 1) * (1.0 + 0.35 * (oblique_scale - 1.0));
+  const double r_yaw = (log(std::abs(armor.ypd_in_world[2]) + 1) / 200 + 9e-2) * oblique_scale;
+  Eigen::VectorXd R_dig{{4e-3, 4e-3, r_dist, r_yaw}};
 
   //测量过程噪声偏差的方差
   Eigen::MatrixXd R = R_dig.asDiagonal();

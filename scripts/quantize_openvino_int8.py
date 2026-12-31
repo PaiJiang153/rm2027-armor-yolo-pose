@@ -31,12 +31,15 @@ def load_calib_dataset(calib_dir: Path):
     return samples
 
 
-def quantize_one(onnx_path: Path, out_dir: Path, calib_samples):
+def export_fp16_and_int8(onnx_path: Path, fp16_dir: Path, int8_dir: Path, calib_samples):
     core = ov.Core()
     ov_model = core.read_model(str(onnx_path))
 
+    fp16_dir.mkdir(parents=True, exist_ok=True)
+    ov.save_model(ov_model, str(fp16_dir / "best.xml"), compress_to_fp16=True)
+    print(f"[OK] Saved FP16 OpenVINO IR -> {fp16_dir / 'best.xml'} ({(fp16_dir / 'best.bin').stat().st_size / 1e6:.2f} MB)", flush=True)
+
     calib_ds = nncf.Dataset(calib_samples, lambda x: x)
-    # Use PERFORMANCE preset + keep final pose/bbox decoding heads accurate
     q_model = nncf.quantize(
         ov_model,
         calib_ds,
@@ -45,29 +48,41 @@ def quantize_one(onnx_path: Path, out_dir: Path, calib_samples):
         fast_bias_correction=True,
     )
 
-    out_dir.mkdir(parents=True, exist_ok=True)
-    out_xml = out_dir / "best.xml"
+    int8_dir.mkdir(parents=True, exist_ok=True)
+    out_xml = int8_dir / "best.xml"
     ov.save_model(q_model, str(out_xml), compress_to_fp16=False)
-    print(f"[OK] Saved INT8 OpenVINO IR -> {out_xml} ({(out_dir / 'best.bin').stat().st_size / 1e6:.2f} MB)", flush=True)
+    print(f"[OK] Saved INT8 OpenVINO IR -> {out_xml} ({(int8_dir / 'best.bin').stat().st_size / 1e6:.2f} MB)", flush=True)
 
 
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--repo", default="/data/rm2027_armor_pipeline/rm2027-armor-yolo-pose")
+    parser.add_argument("--only-2cls", action="store_true", help="Only export decoupled 2-class models")
     args = parser.parse_args()
     repo = Path(args.repo)
     samples = load_calib_dataset(repo / "calib_640")
 
-    quantize_one(
-        repo / "weights/yolo11s_pose/rm2027_yolo11s_pose_jetson_trt_opset12.onnx",
-        repo / "weights/yolo11s_pose/openvino_int8",
-        samples,
-    )
-    quantize_one(
-        repo / "weights/yolo11n_pose/rm2027_yolo11n_pose_jetson_trt_opset12.onnx",
-        repo / "weights/yolo11n_pose/openvino_int8",
-        samples,
-    )
+    targets = [
+        ("yolo11n_pose_2cls", "rm2027_yolo11n_pose_2cls_jetson_trt_opset12.onnx"),
+        ("yolo11s_pose_2cls", "rm2027_yolo11s_pose_2cls_jetson_trt_opset12.onnx"),
+    ]
+    if not args.only_2cls:
+        targets += [
+            ("yolo11s_pose", "rm2027_yolo11s_pose_jetson_trt_opset12.onnx"),
+            ("yolo11n_pose", "rm2027_yolo11n_pose_jetson_trt_opset12.onnx"),
+        ]
+
+    for subdir, onnx_name in targets:
+        onnx_path = repo / "weights" / subdir / onnx_name
+        if not onnx_path.is_file():
+            print(f"[SKIP] Missing {onnx_path}", flush=True)
+            continue
+        export_fp16_and_int8(
+            onnx_path,
+            repo / "weights" / subdir / "openvino_fp16",
+            repo / "weights" / subdir / "openvino_int8",
+            samples,
+        )
 
 
 if __name__ == "__main__":

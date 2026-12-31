@@ -4,8 +4,11 @@ enemy_color: "blue"
 
 #####-----神经网络参数（Jetson TensorRT GPU 推理）-----#####
 yolo_name: yolo11_rm2027_trt
-# 先在 Jetson 上运行 ../scripts/build_jetson_engine.sh 生成以下 FP16 引擎：
-yolo11_rm2027_trt_model_path: ../weights/yolo11s_pose/rm2027_yolo11s_pose_fp16.engine
+# 先在 Jetson 上运行 ../scripts/build_jetson_engine.sh 生成以下 FP16 引擎（P1 解耦 2 类四点版）：
+yolo11_rm2027_trt_model_path: ../weights/yolo11s_pose_2cls/rm2027_yolo11s_pose_2cls_fp16.engine
+digit_cls_model_path: ../weights/digit_cls/rm2027_digit_cls.onnx
+digit_min_aspect: 0.40
+digit_min_confidence: 0.55
 
 classify_model: assets/tiny_resnet.onnx
 yolo11_rm2027_model_path: ../weights/yolo11s_pose/openvino_fp16/best.xml
@@ -14,7 +17,7 @@ yolov8_model_path: assets/yolov8.xml
 yolov5_model_path: assets/yolov5.xml
 device: CPU
 min_confidence: 0.50
-side_min_confidence: 0.22
+side_min_confidence: 0.38
 nms_threshold: 0.35
 use_traditional: false
 

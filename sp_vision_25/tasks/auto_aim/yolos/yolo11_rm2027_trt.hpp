@@ -14,6 +14,7 @@
 
 #include "tasks/auto_aim/armor.hpp"
 #include "tasks/auto_aim/yolo.hpp"
+#include "tasks/auto_aim/yolos/rm2027_digit_classifier.hpp"
 
 namespace auto_aim
 {
@@ -40,15 +41,14 @@ private:
 
   static constexpr int kInputW = 640;
   static constexpr int kInputH = 640;
-  static constexpr int kClassNum = 8;
   static constexpr int kNumKpts = 4;
   static constexpr int kKptDims = 3;
-  static constexpr int kOutChannels = 4 + kClassNum + kNumKpts * kKptDims;  // 24
-  static constexpr int kNumAnchors = 8400;
 
   float nms_threshold_ = 0.35f;
   float score_threshold_ = 0.50f;
   float side_score_threshold_ = 0.22f;
+  float digit_min_aspect_ = 0.40f;
+  float digit_min_confidence_ = 0.55f;
 
   cv::Rect roi_;
   cv::Point2f offset_;
@@ -58,11 +58,12 @@ private:
   nvinfer1::ICudaEngine * engine_ = nullptr;
   nvinfer1::IExecutionContext * context_ = nullptr;
   cudaStream_t stream_ = nullptr;
+  RM2027DigitClassifier digit_cls_;
 
   std::string input_name_ = "images";
   std::string output_name_ = "output0";
-  int out_dim1_ = kOutChannels;
-  int out_dim2_ = kNumAnchors;
+  int out_dim1_ = 18;  // Auto-discovered from engine (18 for 2-cls decoupled, 24 for legacy 8-cls)
+  int out_dim2_ = 8400;
 
   float * h_input_ = nullptr;
   float * h_output_ = nullptr;

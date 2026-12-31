@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cstring>
 #include <fstream>
 #include <stdexcept>
 #include <utility>
@@ -19,15 +20,16 @@ namespace auto_aim
 namespace
 {
 constexpr std::array<std::pair<int, int>, 8> kClassToColorNum = {{
-  {0, 1},  // 0: B1 (blue, one, big)
-  {0, 3},  // 1: B3 (blue, three, small)
-  {0, 4},  // 2: B4 (blue, four, small)
-  {0, 0},  // 3: B7 (blue, sentry, small)
-  {1, 1},  // 4: R1 (red,  one, big)
-  {1, 3},  // 5: R3 (red,  three, small)
-  {1, 4},  // 6: R4 (red,  four, small)
-  {1, 0},  // 7: R7 (red,  sentry, small)
+  {0, 1}, {0, 3}, {0, 4}, {0, 0},
+  {1, 1}, {1, 3}, {1, 4}, {1, 0},
 }};
+
+ArmorPriority make_priority(int num_id)
+{
+  if (num_id == 1) return ArmorPriority::first;
+  if (num_id == 3 || num_id == 4) return ArmorPriority::second;
+  return ArmorPriority::third;
+}
 
 void check_cuda(cudaError_t err, const char * ctx)
 {
@@ -53,6 +55,15 @@ YOLO11RM2027TRT::YOLO11RM2027TRT(const std::string & config_path, bool debug) : 
   if (yaml["side_min_confidence"]) side_score_threshold_ = yaml["side_min_confidence"].as<float>();
   side_score_threshold_ = std::min(side_score_threshold_, score_threshold_);
   if (yaml["nms_threshold"]) nms_threshold_ = yaml["nms_threshold"].as<float>();
+  if (yaml["digit_min_aspect"]) digit_min_aspect_ = yaml["digit_min_aspect"].as<float>();
+  if (yaml["digit_min_confidence"]) digit_min_confidence_ = yaml["digit_min_confidence"].as<float>();
+
+  if (yaml["digit_cls_model_path"]) {
+    auto dpath = yaml["digit_cls_model_path"].as<std::string>();
+    if (digit_cls_.load(dpath)) {
+      tools::logger()->info("[YOLO11RM2027TRT] loaded decoupled digit classifier: {}", dpath);
+    }
+  }
 
   int x = 0, y = 0, width = 0, height = 0;
   if (yaml["roi"]) {
@@ -85,7 +96,6 @@ YOLO11RM2027TRT::YOLO11RM2027TRT(const std::string & config_path, bool debug) : 
   context_ = engine_->createExecutionContext();
   if (!context_) throw std::runtime_error("[YOLO11RM2027TRT] createExecutionContext failed");
 
-  // Discover tensor names & output dimensions dynamically (TensorRT 10.x API)
   const int nb_io = engine_->getNbIOTensors();
   for (int i = 0; i < nb_io; ++i) {
     const char * name = engine_->getIOTensorName(i);
@@ -157,22 +167,11 @@ std::list<Armor> YOLO11RM2027TRT::detect(const cv::Mat & raw_img, int frame_coun
   cv::Mat canvas(kInputH, kInputW, CV_8UC3, cv::Scalar(0, 0, 0));
   cv::resize(bgr_img, canvas(cv::Rect(0, 0, w, h)), {w, h});
 
-  // Fast BGR NHWC uint8 -> RGB NCHW float32 [0, 1] directly into pinned host memory
-  constexpr float kInv255 = 1.0f / 255.0f;
-  constexpr int kPlane = kInputH * kInputW;
-  float * dst_r = h_input_;
-  float * dst_g = h_input_ + kPlane;
-  float * dst_b = h_input_ + 2 * kPlane;
-
-  for (int row = 0; row < kInputH; ++row) {
-    const uint8_t * src = canvas.ptr<uint8_t>(row);
-    const int base = row * kInputW;
-    for (int col = 0; col < kInputW; ++col) {
-      dst_b[base + col] = src[col * 3 + 0] * kInv255;
-      dst_g[base + col] = src[col * 3 + 1] * kInv255;
-      dst_r[base + col] = src[col * 3 + 2] * kInv255;
-    }
-  }
+  // SIMD/NEON-vectorized BGR->RGB NCHW float32 [0,1] via OpenCV blobFromImage (replaces slow scalar loop)
+  cv::Mat blob = cv::dnn::blobFromImage(
+    canvas, 1.0 / 255.0, cv::Size(kInputW, kInputH), cv::Scalar(), /*swapRB=*/true, /*crop=*/false,
+    CV_32F);
+  std::memcpy(h_input_, blob.ptr<float>(0), input_bytes_);
 
   check_cuda(cudaMemcpyAsync(d_input_, h_input_, input_bytes_, cudaMemcpyHostToDevice, stream_), "H2D");
   if (!context_->enqueueV3(stream_)) {
@@ -192,29 +191,34 @@ std::list<Armor> YOLO11RM2027TRT::parse(
   cv::Mat transposed;
   cv::transpose(output, transposed);
 
-  if (transposed.cols < kOutChannels) {
+  const int class_num = transposed.cols - 4 - kNumKpts * kKptDims;
+  if (class_num != 2 && class_num != 8) {
     tools::logger()->error(
-      "[YOLO11RM2027TRT] unexpected output cols={}, expected >= {}", transposed.cols, kOutChannels);
+      "[YOLO11RM2027TRT] unexpected output cols={}, inferred class_num={}", transposed.cols, class_num);
     return {};
   }
+
+  const bool is_decoupled_2cls = (class_num == 2);
+  const float cand_thresh = is_decoupled_2cls ? score_threshold_ : side_score_threshold_;
 
   std::vector<int> ids;
   std::vector<float> confidences;
   std::vector<cv::Rect> boxes;
-  std::vector<std::vector<cv::Point2f>> armors_key_points;
+  std::vector<std::array<cv::Point2f, 4>> raw_kpts_list;
+  std::vector<std::vector<cv::Point2f>> cw_kpts_list;
 
   for (int r = 0; r < transposed.rows; ++r) {
     const float * row = transposed.ptr<float>(r);
 
     int best_cls = 0;
     float best_score = row[4];
-    for (int c = 1; c < kClassNum; ++c) {
+    for (int c = 1; c < class_num; ++c) {
       if (row[4 + c] > best_score) {
         best_score = row[4 + c];
         best_cls = c;
       }
     }
-    if (best_score < side_score_threshold_) continue;
+    if (best_score < cand_thresh) continue;
 
     const float cx = row[0];
     const float cy = row[1];
@@ -225,79 +229,88 @@ std::list<Armor> YOLO11RM2027TRT::parse(
     const int width = static_cast<int>(bw / scale);
     const int height = static_cast<int>(bh / scale);
 
-    const float * kpt_ptr = row + 4 + kClassNum;
+    const float * kpt_ptr = row + 4 + class_num;
     std::array<cv::Point2f, 4> raw_kpts;
     for (int i = 0; i < kNumKpts; ++i) {
       raw_kpts[i] = cv::Point2f(
         static_cast<float>(kpt_ptr[i * kKptDims + 0] / scale),
         static_cast<float>(kpt_ptr[i * kKptDims + 1] / scale));
     }
-    // Convert TL->BL->BR->TR to sp_vision Solver clockwise TL->TR->BR->BL
     std::vector<cv::Point2f> ordered_kpts = {raw_kpts[0], raw_kpts[3], raw_kpts[2], raw_kpts[1]};
 
     ids.emplace_back(best_cls);
     confidences.emplace_back(best_score);
     boxes.emplace_back(left, top, width, height);
-    armors_key_points.emplace_back(std::move(ordered_kpts));
+    raw_kpts_list.emplace_back(raw_kpts);
+    cw_kpts_list.emplace_back(std::move(ordered_kpts));
   }
 
   std::vector<int> indices;
-  cv::dnn::NMSBoxes(boxes, confidences, side_score_threshold_, nms_threshold_, indices);
-
-  std::vector<int> primary_indices;
-  for (const auto & i : indices) {
-    if (confidences[i] >= score_threshold_) primary_indices.push_back(i);
-  }
-
-  auto make_priority = [](int num_id) -> ArmorPriority {
-    if (num_id == 1) return ArmorPriority::first;
-    if (num_id == 3 || num_id == 4) return ArmorPriority::second;
-    return ArmorPriority::third;
-  };
+  cv::dnn::NMSBoxes(boxes, confidences, cand_thresh, nms_threshold_, indices);
 
   std::list<Armor> armors;
-  auto push_armor = [&](int idx, int color_id, int num_id) {
-    if (use_roi_) {
-      armors.emplace_back(color_id, num_id, confidences[idx], boxes[idx], armors_key_points[idx], offset_);
-    } else {
-      armors.emplace_back(color_id, num_id, confidences[idx], boxes[idx], armors_key_points[idx]);
-    }
-    armors.back().class_id = ids[idx];
-    armors.back().priority = make_priority(num_id);
-    armors.back().center_norm = get_center_norm(bgr_img, armors.back().center);
-  };
+  if (is_decoupled_2cls) {
+    for (const auto & i : indices) {
+      const int color_id = ids[i];
+      const auto & rk = raw_kpts_list[i];
+      const float w_px = 0.5f * (cv::norm(rk[3] - rk[0]) + cv::norm(rk[2] - rk[1]));
+      const float h_px = 0.5f * (cv::norm(rk[1] - rk[0]) + cv::norm(rk[2] - rk[3]));
+      const float aspect = w_px / std::max(h_px, 1.0f);
 
-  for (const auto & i : primary_indices) {
-    auto [color_id, num_id] = kClassToColorNum[ids[i]];
-    push_armor(i, color_id, num_id);
-  }
-
-  for (const auto & i : indices) {
-    if (confidences[i] >= score_threshold_) continue;
-    auto [c_color, c_num] = kClassToColorNum[ids[i]];
-    const auto & b = boxes[i];
-    const float cx = b.x + 0.5f * b.width;
-    const float cy = b.y + 0.5f * b.height;
-    const float bh = static_cast<float>(std::max(b.height, 1));
-
-    for (const auto & pi : primary_indices) {
-      auto [p_color, p_num] = kClassToColorNum[ids[pi]];
-      if (p_color != c_color) continue;
-      const auto & pb = boxes[pi];
-      const float pcx = pb.x + 0.5f * pb.width;
-      const float pcy = pb.y + 0.5f * pb.height;
-      const float ph = static_cast<float>(std::max(pb.height, 1));
-      const float dx = std::abs(cx - pcx);
-      const float dy = std::abs(cy - pcy);
-      if (bh >= 0.55f * ph && bh <= 1.40f * ph && dy <= 0.70f * ph && dx >= 0.45f * ph && dx <= 4.2f * ph) {
-        push_armor(i, p_color, p_num);
-        break;
+      int num_id = -1;
+      if (aspect >= digit_min_aspect_ && digit_cls_.is_loaded()) {
+        std::array<cv::Point2f, 4> crop_pts = rk;
+        if (use_roi_) {
+          for (auto & p : crop_pts) p += offset_;
+        }
+        auto [pred_num, digit_prob] = digit_cls_.classify(bgr_img, crop_pts);
+        if (digit_prob >= digit_min_confidence_) num_id = pred_num;
       }
+
+      if (num_id >= 0) {
+        if (use_roi_) {
+          armors.emplace_back(color_id, num_id, confidences[i], boxes[i], cw_kpts_list[i], offset_);
+        } else {
+          armors.emplace_back(color_id, num_id, confidences[i], boxes[i], cw_kpts_list[i]);
+        }
+        armors.back().priority = make_priority(num_id);
+      } else {
+        if (use_roi_) {
+          armors.emplace_back(color_id, 0, confidences[i], boxes[i], cw_kpts_list[i], offset_);
+        } else {
+          armors.emplace_back(color_id, 0, confidences[i], boxes[i], cw_kpts_list[i]);
+        }
+        armors.back().name = ArmorName::not_armor;
+        armors.back().priority = ArmorPriority::fifth;
+      }
+      armors.back().class_id = color_id;
+      armors.back().center_norm = get_center_norm(bgr_img, armors.back().center);
+    }
+  } else {
+    for (const auto & i : indices) {
+      auto [c_color, c_num] = kClassToColorNum[ids[i]];
+      if (confidences[i] >= score_threshold_) {
+        if (use_roi_) {
+          armors.emplace_back(c_color, c_num, confidences[i], boxes[i], cw_kpts_list[i], offset_);
+        } else {
+          armors.emplace_back(c_color, c_num, confidences[i], boxes[i], cw_kpts_list[i]);
+        }
+        armors.back().priority = make_priority(c_num);
+      } else {
+        if (use_roi_) {
+          armors.emplace_back(c_color, 0, confidences[i], boxes[i], cw_kpts_list[i], offset_);
+        } else {
+          armors.emplace_back(c_color, 0, confidences[i], boxes[i], cw_kpts_list[i]);
+        }
+        armors.back().name = ArmorName::not_armor;
+        armors.back().priority = ArmorPriority::fifth;
+      }
+      armors.back().class_id = ids[i];
+      armors.back().center_norm = get_center_norm(bgr_img, armors.back().center);
     }
   }
 
   if (debug_) draw_detections(bgr_img, armors, frame_count);
-
   return armors;
 }
 

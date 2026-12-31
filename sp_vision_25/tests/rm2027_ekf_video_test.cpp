@@ -73,19 +73,23 @@ int main(int argc, char * argv[])
 
     if (tracker.state() == "tracking") tracking_frames++;
 
-    // 1. Draw raw YOLO11 V2 detections (Green quads)
+    // 1. Draw raw YOLO11 P1+P2 detections (Green = Digit-verified front plate, Orange = 3D-bound oblique side plate)
     for (const auto & a : raw_armors) {
       std::vector<cv::Point> poly;
       for (const auto & p : a.points) poly.emplace_back(cvRound(p.x), cvRound(p.y));
-      cv::polylines(img, poly, true, cv::Scalar(0, 255, 0), 2, cv::LINE_AA);
+      const bool is_side = (a.name == auto_aim::ArmorName::not_armor);
+      const cv::Scalar col = is_side ? cv::Scalar(0, 195, 255) : cv::Scalar(0, 255, 0);
+      cv::polylines(img, poly, true, col, 2, cv::LINE_AA);
       for (const auto & p : poly) cv::circle(img, p, 3, cv::Scalar(0, 255, 255), -1, cv::LINE_AA);
-      auto lbl = fmt::format("{} {:.2f}", auto_aim::ARMOR_NAMES[a.name], a.confidence);
+      auto lbl = is_side
+                   ? fmt::format("SIDE-3D {:.2f}", a.confidence)
+                   : fmt::format("{} {:.2f}", auto_aim::ARMOR_NAMES[a.name], a.confidence);
       cv::putText(
         img, lbl, cv::Point(poly[0].x, std::max(20, poly[0].y - 6)), cv::FONT_HERSHEY_SIMPLEX,
         0.55, cv::Scalar(0, 0, 0), 3, cv::LINE_AA);
       cv::putText(
         img, lbl, cv::Point(poly[0].x, std::max(20, poly[0].y - 6)), cv::FONT_HERSHEY_SIMPLEX,
-        0.55, cv::Scalar(0, 255, 0), 1, cv::LINE_AA);
+        0.55, col, 1, cv::LINE_AA);
     }
 
     // 2. Draw Whole-Robot 11-State EKF 4-Armor Reprojection (Cyan) + Future Prediction (Red/Yellow)
@@ -153,19 +157,19 @@ int main(int argc, char * argv[])
     }
 
     // Top telemetry banner
-    cv::rectangle(img, cv::Rect(10, 10, 960, 68), cv::Scalar(20, 24, 30), -1);
+    cv::rectangle(img, cv::Rect(10, 10, 1020, 68), cv::Scalar(20, 24, 30), -1);
     cv::putText(
-      img, "RM2027 V2 Dual-Armor + Whole-Robot 11-State EKF & Bullet-Lead Prediction",
+      img, "RM2027 P1+P2 Decoupled 2-Cls + DigitCNN + 3D Assoc & Aspect-Adaptive EKF",
       cv::Point(20, 34), cv::FONT_HERSHEY_SIMPLEX, 0.65, cv::Scalar(255, 255, 255), 2, cv::LINE_AA);
     cv::putText(
       img, ekf_hud, cv::Point(20, 64), cv::FONT_HERSHEY_SIMPLEX, 0.60,
       (n_dets >= 2) ? cv::Scalar(80, 255, 120) : cv::Scalar(200, 220, 240), 2, cv::LINE_AA);
 
     // Legend bottom-left
-    cv::rectangle(img, cv::Rect(10, out_h - 40, 670, 30), cv::Scalar(20, 24, 30), -1);
+    cv::rectangle(img, cv::Rect(10, out_h - 40, 880, 30), cv::Scalar(20, 24, 30), -1);
     cv::putText(
-      img, "GREEN: YOLO11 V2 Det  |  CYAN: 4-Armor EKF Model  |  RED: Future Aim Pred",
-      cv::Point(20, out_h - 19), cv::FONT_HERSHEY_SIMPLEX, 0.52, cv::Scalar(235, 235, 235), 1, cv::LINE_AA);
+      img, "GREEN: Front+DigitCNN | ORANGE: Oblique Side(3D-Bound) | CYAN: 4-Armor EKF | RED: Aim Pred",
+      cv::Point(20, out_h - 19), cv::FONT_HERSHEY_SIMPLEX, 0.50, cv::Scalar(235, 235, 235), 1, cv::LINE_AA);
 
     writer.write(img);
     out_idx++;

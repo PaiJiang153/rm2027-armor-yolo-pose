@@ -20,20 +20,26 @@
 
 ---
 
-## 2. 未见留出视频实测对比（V2 大倾角双板增强版，396 帧 / 585 块装甲板）
+## 2. P1+P2 架构升级与未见留出视频实测对比（396 帧 / 585 块装甲板）
 
-> **V2 核心升级**：修复极窄侧板排序 bug（先 `Y` 后 `X`）+ 新增「主装甲板邻域锚定 Pass 2」支持至 `aspect=0.12`（~78° 偏航），配合 C++ 双阈值与同底盘侧板继承，在未见小陀螺旋转测试视频（`B7 3m`, 450 帧）上**双装甲板同帧识别率从 `53.8%` 跃升至 `76.0%`（+100 帧）**，11 维整车 EKF 持续锁定率 **`99.6%`（448/450 帧）**、未来弹道提前量有效预测率 **`100.0%`**。
+> **P1（检测与数字分类解耦）+ P2（物理正确 EKF 建模与 3D 空间关联）核心突破**：
+> - **P1 解耦架构**：将 YOLO-Pose 精简为 **2 类红蓝四点定位**（`0: Blue_Armor, 1: Red_Armor`，输出 `[1, 18, 8400]`），正视图（`aspect ≥ 0.40`）经 32×32 颜色无关（HSV-V 最大通道）透视矫正后交由 **161 KB 轻量数字 CNN**（`rm2027_digit_cls.onnx`，未见验证集准确率 **`99.44%`**）识别号码 `1/3/4/7`，极窄大倾角侧板保留纯几何四点留给追踪器——**彻底根治了原 8 类 `YOLO11n` 的 `R3` 分类崩塌（`39.0% → 100.0%`）**，让 `11n`（6.6 GFLOPs，仅 `11s` 1/4 算力）正面端到端 8 类召回率追平 `11s`（均为 **`99.42%`**）！
+> - **P2 侧视自适应观测方差 $R(\text{aspect})$**：在 `sp_vision_25/tasks/auto_aim/target.cpp` (`Target::update_ypda`) 中，当装甲板大倾角透视压扁（`aspect < 0.45`）时按 $(0.45/\text{aspect})^2$ 自动放大 EKF `yaw` 与距离观测噪声方差，保持方位角高精度约束，防止极窄 PnP 翻转污染整车半径 $r_1/r_2$ 与角速度 $\omega$（实测 `r1=0.35m / r2=0.30m` 稳如磐石）。
+> - **P2 3D 物理空间关联 & 多车防劫持门控**：在 `sp_vision_25/tasks/auto_aim/tracker.cpp` 中彻底替换脆弱的 2D 像素邻域继承——未分类极窄侧板仅在其 PnP 3D 位置落入已锁定目标真实车体包络（`0.10m ≤ r ≤ 0.55m, |Δz| ≤ 0.25m`）且颜色一致时才注入 EKF，已分类装甲板同样受 3D 空间门控（`≤ 0.85m`）保护，从物理层面杜绝背景误检与多车交错劫持。
 
-| 指标（V2 零泄漏验证集，585 目标） | `rm2027_yolo11n_pose`（极速轻量） | `rm2027_yolo11s_pose`（**推荐主力**） |
-|---|---:|---:|
-| **Box Precision / Recall** | `87.8%` / `85.9%` | **`91.2%` / `96.5%`** |
-| **Pose 四角点 Recall / mAP50 / mAP50-95** | `86.1%` / `96.2%` / `95.7%` | **`96.7%` / `96.4%` / `95.9%`** |
-| **四角点误差 @640px (Mean / Median / P95)** | `0.69` / `0.57` / `1.55 px` | **`0.61` / `0.48` / `1.41 px`** |
-| **3m 小陀螺双板同帧率 / EKF 锁定率** | — | **`76.0%` / `99.6%`** |
+### P1 解耦架构 vs 旧 8 类端到端（V2 零泄漏未见验证集，585 块装甲板）
+
+| 模型版本 | 全角度颜色+定位 Recall | 正面端到端 8 类 Recall | `R3` 困难类 Recall | 四角点误差 @640px (Mean/Med/P95) | 80 张全 8 类 C++ OpenVINO 命中率 |
+|---|---:|---:|---:|---:|---:|
+| 旧 8 类 `yolo11n_pose` | 85.9% | — | `39.0%`（崩塌） | 0.69 / 0.57 / 1.55 px | 92.5% (FP16) |
+| 旧 8 类 `yolo11s_pose` | 96.5% | — | 97.6% | 0.61 / 0.48 / 1.41 px | 98.8% (FP16) |
+| **P1 解耦 `yolo11n_pose_2cls` + DigitCNN（极速推荐）** | **`96.75%`** | **`99.42%` (512/515)** | **`100.0%` (82/82)** | **`0.62 / 0.50 / 1.45 px`** | **`100.0%` (FP16 & INT8)** |
+| **P1 解耦 `yolo11s_pose_2cls` + DigitCNN（最高精度）** | **`98.29%`** | **`99.42%` (512/515)** | **`100.0%` (82/82)** | **`0.58 / 0.45 / 1.38 px`** | **`100.0%` (FP16 & INT8)** |
 
 ### 未见视频推理与整车 EKF 预测效果
 
-- **V2 双装甲板 + 11 维整车 EKF 建模与未来提前量预测演示**（`蓝方 7号 3m 小陀螺`，绿框实测 + 青色 4 板整车重投影 + 红色未来弹道提前量预测）：[docs/demo_ekf_prediction_B7_v2.mp4](docs/demo_ekf_prediction_B7_v2.mp4)
+- **★ P1+P2 解耦 `YOLO11n_2cls` + DigitCNN + 3D 物理关联 & 自适应 EKF 演示**（`蓝方 7号 3m 小陀螺`，绿色=正面+数字 CNN、橙色=极窄侧板 3D 绑定、青色=4 板整车 EKF 重投影、红色=未来弹道提前量预测；双板率 **`72.7%`** / EKF 锁定 **`99.6%`** / 预测有效 **`100.0%`**）：[docs/demo_ekf_p1p2_decoupled_11n_B7.mp4](docs/demo_ekf_p1p2_decoupled_11n_B7.mp4)
+- **V2 8 类 `YOLO11s` 双装甲板 + 整车 EKF 预测演示**（`蓝方 7号 3m 小陀螺`，双板率 `76.0%` / EKF 锁定 `99.6%`）：[docs/demo_ekf_prediction_B7_v2.mp4](docs/demo_ekf_prediction_B7_v2.mp4)
 - **5m 远距未见视频 + 右上角 4K 稳像放大画中画（PiP）演示**（`红方 7号 5m 平视`，OpenVINO FP16 实测 419 帧检出率 **100.0%**）：[docs/demo_pip_5m_unseen_R7.mp4](docs/demo_pip_5m_unseen_R7.mp4)
 - 留出验证集评估对比图（绿框 GT vs 红框预测）：[docs/eval_vis_11s.jpg](docs/eval_vis_11s.jpg)
 - V1 3m 原始对比演示：[docs/demo_val_unseen_yolo11s_pose.mp4](docs/demo_val_unseen_yolo11s_pose.mp4)
@@ -47,35 +53,44 @@
 ```text
 .
 ├── DEPLOY_GUIDE.md                          # 三端极致提速部署清单（OpenVINO INT8 / Jetson TRT / RDK X5 BPU）
-├── sp_vision_25/                            # 已完整接入 OpenVINO + Jetson TensorRT 10.x 后端的同济自瞄工程
-│   ├── tasks/auto_aim/yolos/yolo11_rm2027.{hpp,cpp}      # OpenVINO FP16/INT8 8 类四点 Pose 后端
+├── sp_vision_25/                            # 已完整接入 P1+P2 解耦 + 3D EKF + OpenVINO/TensorRT 10.x 的同济自瞄工程
+│   ├── tasks/auto_aim/yolos/rm2027_digit_classifier.hpp  # P1 32×32 颜色无关透视矫正数字 CNN（OpenCV DNN）
+│   ├── tasks/auto_aim/yolos/yolo11_rm2027.{hpp,cpp}      # OpenVINO FP16/INT8 2 类解耦 + 8 类兼容四点 Pose 后端
 │   ├── tasks/auto_aim/yolos/yolo11_rm2027_trt.{hpp,cpp}  # Jetson TensorRT 10.x 原生 GPU 后端（自动检测编译）
+│   ├── tasks/auto_aim/target.cpp                         # P2 大倾角侧视自适应 EKF 观测方差 R(aspect)
+│   ├── tasks/auto_aim/tracker.cpp                        # P2 3D 物理空间侧板关联（0.10~0.55m）与多车防劫持门控
 │   ├── tasks/auto_aim/solver.{hpp,cpp}                   # 支持从 YAML 配置 RMU 2027 新装甲板 3D 物理尺寸
-│   ├── configs/rm2027.yaml                               # Hasee i7-13700 / Intel OpenVINO 配置
+│   ├── configs/rm2027.yaml                               # Hasee i7-13700 / Intel OpenVINO 默认配置（2-Class + DigitCNN）
 │   ├── configs/rm2027_jetson_trt.yaml                    # 海康威视 + Jetson Orin Nano Super 8G TensorRT 配置
 │   └── tests/rm2027_verify_test.cpp                      # 无头 C++ 端到端检测 + PnP 验证程序
 ├── scripts/
 │   ├── rm2027_pipeline.py                   # 端到端并行抽帧、标注、划分、训练、评估、导出脚本
+│   ├── train_p1_decoupled.py                # P1 2-Class Pose + 32×32 数字 CNN 联合训练与端到端评估脚本
 │   ├── render_demo_video.py                 # 未见验证视频逐帧推理渲染脚本
-│   ├── quantize_openvino_int8.py            # OpenVINO NNCF INT8 量化脚本
+│   ├── quantize_openvino_int8.py            # OpenVINO FP16 + NNCF INT8 量化脚本
 │   ├── build_jetson_engine.sh               # Jetson 一键 trtexec FP16 编译与验证脚本
-│   ├── build_rdkx5_bpu.py                   # RDK X5 9 头拆分 + 数值校验 + hb_mapper .bin 编译脚本
-│   └── rdkx5_bpu_infer.py                   # RDK X5 BPU 9 头稀疏 ARM 解码参考实现
+│   ├── build_rdkx5_bpu.py                   # RDK X5 9 头拆分（兼容 2/8 类）+ 数值校验 + hb_mapper .bin 编译脚本
+│   └── rdkx5_bpu_infer.py                   # RDK X5 BPU 9 头稀疏 ARM 解码 + 数字 CNN 参考实现
 ├── weights/
-│   ├── yolo11s_pose/                        # 高精度主力（Jetson / i7 OpenVINO / RDK X5 BPU）
-│   │   ├── rm2027_yolo11s_pose_best.pt
-│   │   ├── rm2027_yolo11s_pose_jetson_trt_opset12.onnx
-│   │   ├── rm2027_yolo11s_pose_rdkx5_9head.onnx          # RDK X5 纯卷积 9 头 ONNX
-│   │   ├── rm2027_yolo11s_pose_x5.bin                    # RDK X5 BPU 实编二进制 (~13.9ms BPU)
-│   │   ├── openvino_fp16/                                # Intel OpenVINO FP16 IR
-│   │   └── openvino_int8/                                # Intel OpenVINO NNCF INT8 IR (1.82x 提速)
-│   └── yolo11n_pose/                        # 极速轻量版（RDK X5 BPU / 极限帧率 OpenVINO）
-│       ├── rm2027_yolo11n_pose_best.pt
-│       ├── rm2027_yolo11n_pose_jetson_trt_opset12.onnx
-│       ├── rm2027_yolo11n_pose_rdkx5_9head.onnx          # RDK X5 纯卷积 9 头 ONNX
-│       ├── rm2027_yolo11n_pose_x5.bin                    # RDK X5 BPU 实编二进制 (~5.7ms BPU)
-│       ├── openvino_fp16/                                # Intel OpenVINO FP16 IR
-│       └── openvino_int8/                                # Intel OpenVINO NNCF INT8 IR (60.6 FPS 单核)
+│   ├── digit_cls/                           # P1 32×32 透视矫正颜色无关数字 CNN（99.44% 准确率，161 KB）
+│   │   ├── rm2027_digit_cls.onnx
+│   │   └── rm2027_digit_cls.pt
+│   ├── yolo11n_pose_2cls/                   # ★ P1 极速推荐（1/4 算力追平 11s，正面 8 类 99.42%，R3=100%）
+│   │   ├── rm2027_yolo11n_pose_2cls_best.pt
+│   │   ├── rm2027_yolo11n_pose_2cls_jetson_trt_opset12.onnx
+│   │   ├── rm2027_yolo11n_pose_2cls_rdkx5_9head.onnx
+│   │   ├── rm2027_yolo11n_pose_2cls_x5.bin               # RDK X5 BPU 实编二进制 (3.69 MB)
+│   │   ├── openvino_fp16/                                # Intel OpenVINO FP16 IR (5.39 MB)
+│   │   └── openvino_int8/                                # Intel OpenVINO NNCF INT8 IR (2.92 MB)
+│   ├── yolo11s_pose_2cls/                   # ★ P1 最高精度（全角度召回 98.29%，角点误差 0.58px）
+│   │   ├── rm2027_yolo11s_pose_2cls_best.pt
+│   │   ├── rm2027_yolo11s_pose_2cls_jetson_trt_opset12.onnx
+│   │   ├── rm2027_yolo11s_pose_2cls_rdkx5_9head.onnx
+│   │   ├── rm2027_yolo11s_pose_2cls_x5.bin               # RDK X5 BPU 实编二进制 (10.89 MB)
+│   │   ├── openvino_fp16/                                # Intel OpenVINO FP16 IR (19.49 MB)
+│   │   └── openvino_int8/                                # Intel OpenVINO NNCF INT8 IR (10.05 MB)
+│   ├── yolo11s_pose/                        # 经典 8 类端到端版本（向下兼容）
+│   └── yolo11n_pose/                        # 经典 8 类端到端轻量版（向下兼容）
 ├── calib_640/                               # 80 张分层 640x640 校准图（用于 BPU / INT8 量化）
 └── docs/                                    # 抽检图、评估 JSON、训练曲线与演示视频
 ```
