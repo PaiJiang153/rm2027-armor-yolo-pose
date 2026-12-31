@@ -33,7 +33,8 @@
 ### 未见视频推理效果
 
 - 留出验证集评估对比图（绿框 GT vs 红框预测）：[docs/eval_vis_11s.jpg](docs/eval_vis_11s.jpg)
-- 未见视频逐帧推理演示（`蓝方 7号 3m 平视`，461 帧检出率 **100.0%**）：[docs/demo_val_unseen_yolo11s_pose.mp4](docs/demo_val_unseen_yolo11s_pose.mp4)
+- **5m 远距未见视频 + 右上角 4K 稳像放大画中画（PiP）演示**（`红方 7号 5m 平视`，OpenVINO FP16 实测 419 帧检出率 **100.0%**）：[docs/demo_pip_5m_unseen_R7.mp4](docs/demo_pip_5m_unseen_R7.mp4)
+- 3m 小陀螺双装甲板未见视频推理演示（`蓝方 7号 3m 平视`，461 帧检出率 **100.0%**）：[docs/demo_val_unseen_yolo11s_pose.mp4](docs/demo_val_unseen_yolo11s_pose.mp4)
 
 ![验证集预测对比](docs/eval_vis_11s.jpg)
 
