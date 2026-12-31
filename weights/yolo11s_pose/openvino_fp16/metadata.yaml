@@ -1,0 +1,76 @@
+description: Ultralytics YOLO11s-pose model trained on /root/autodl-tmp/rm2027_armor_pipeline/dataset_pose/dataset.yaml
+author: Ultralytics
+date: "2026-12-31T13:14:51.405526+08:00"
+version: "8.4.268"
+license: AGPL-3.0 License (https://ultralytics.com/license)
+docs: https://docs.ultralytics.com
+stride: 32
+task: pose
+head: Pose
+batch: 1
+imgsz:
+- 640
+- 640
+names:
+  0: B1
+  1: B3
+  2: B4
+  3: B7
+  4: R1
+  5: R3
+  6: R4
+  7: R7
+args:
+  data: null
+  batch: 1
+  fraction: 1.0
+  quantize: 16
+  nms: null
+  embed: null
+  dynamic: false
+channels: 3
+end2end: false
+kpt_shape:
+- 4
+- 3
+kpt_names:
+  0:
+  - "0"
+  - "1"
+  - "2"
+  - "3"
+  1:
+  - "0"
+  - "1"
+  - "2"
+  - "3"
+  2:
+  - "0"
+  - "1"
+  - "2"
+  - "3"
+  3:
+  - "0"
+  - "1"
+  - "2"
+  - "3"
+  4:
+  - "0"
+  - "1"
+  - "2"
+  - "3"
+  5:
+  - "0"
+  - "1"
+  - "2"
+  - "3"
+  6:
+  - "0"
+  - "1"
+  - "2"
+  - "3"
+  7:
+  - "0"
+  - "1"
+  - "2"
+  - "3"
